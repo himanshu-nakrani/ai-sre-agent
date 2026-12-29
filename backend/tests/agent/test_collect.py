@@ -7,7 +7,7 @@ from typing import Any
 from sre_agent.agent.collect import Step, default_steps, run_step
 from sre_agent.domain.inventory import Inventory, Service
 from sre_agent.domain.windows import WindowSpec
-from sre_agent.tools.results import ChangeList, ToolResult
+from sre_agent.tools.results import Change, ChangeList, ToolResult
 from sre_agent.tools.service import TOOLS, ToolError
 
 SPEC = WindowSpec(onset=1_700_000_040)
@@ -46,6 +46,27 @@ async def test_a_good_answer_becomes_observations() -> None:
     outcome = await run_step(Client(result), STEP, SPEC, timeout_s=1)
     assert (outcome.status, outcome.source, outcome.error_code) == ("ok", "change", None)
     assert [o.signal for o in outcome.observations] == ["changes"]
+
+
+async def test_an_observation_says_when_something_was_taken_out_of_it() -> None:
+    def change(summary: str) -> Change:
+        return Change(
+            change_id=summary, at=SPEC.start, service="web", kind="deploy", summary=summary, version=None
+        )
+
+    result = ChangeList(
+        start=SPEC.start,
+        end=SPEC.end,
+        step=60,
+        data_until=None,
+        coverage="recorded",
+        changes=[change("deployed by [redacted:email]"), change("deployed by a robot")],
+    )
+    outcome = await run_step(Client(result), STEP, SPEC, timeout_s=1)
+    assert {o.redacted: "[redacted:email]" in o.summary for o in outcome.observations} == {
+        True: True,
+        False: False,
+    }
 
 
 async def test_a_source_that_hangs_is_cut_off_and_reported() -> None:

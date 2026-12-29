@@ -13,6 +13,7 @@ from sre_agent.domain.inventory import Inventory
 from sre_agent.domain.steps import SOURCE_OF, Outcome, Step
 from sre_agent.domain.windows import WindowSpec
 from sre_agent.evidence.observe import observe
+from sre_agent.tools.redact import is_redacted
 from sre_agent.tools.results import ToolResult
 from sre_agent.tools.service import ToolError
 
@@ -77,7 +78,10 @@ async def run_step(
         step=step,
         status="ok",
         latency_ms=_since(began),
-        observations=observations,
+        observations=[
+            o.model_copy(update={"redacted": True}) if is_redacted((o.summary, o.data)) else o
+            for o in observations
+        ],
         data_until=result.data_until,
     )
 

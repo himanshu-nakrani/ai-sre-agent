@@ -1,17 +1,17 @@
-"""The four read-only tools of one environment (SPEC §5.1). Everything a tool can touch is decided here."""
+"""The four read-only tools of one environment (SPEC §5.1). What a tool may touch and show is decided here."""
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Any
 
 from pydantic import ValidationError
 
 from sre_agent.domain.inventory import Inventory
-from sre_agent.telemetry.backend import SourceUnavailable, TelemetryBackend
+from sre_agent.telemetry.backend import ChangeData, LogData, SourceUnavailable, SpanData, TelemetryBackend
 from sre_agent.tools.arguments import (
     ListChangesArguments,
     MetricWindowArguments,
@@ -19,6 +19,7 @@ from sre_agent.tools.arguments import (
     ToolArguments,
     TraceSampleArguments,
 )
+from sre_agent.tools.redact import redact_columns
 from sre_agent.tools.results import ChangeList, LogSearch, MetricWindow, ToolResult, TraceSample
 from sre_agent.tools.summarise import summarise_changes, summarise_logs, summarise_metrics, summarise_spans
 
@@ -74,7 +75,11 @@ TOOLS: Mapping[str, ToolSpec] = MappingProxyType(
 
 
 class ToolService:
-    """Bound to one environment when it is built, so no argument can reach another one."""
+    """Bound to one environment when it is built, so no argument can reach another one.
+
+    Texts are redacted as they arrive. A later length limit could cut a secret so that no rule knows it, and
+    a search over the raw text would let a caller guess what was hidden.
+    """
 
     def __init__(self, inventory: Inventory, backend: TelemetryBackend) -> None:
         self._inventory = inventory
@@ -127,7 +132,7 @@ class ToolService:
         data = await self._backend.spans(services, a.start, a.end)
         return await asyncio.to_thread(
             summarise_spans,
-            data,
+            await asyncio.to_thread(_redacted, data, "operation", "status_message", "route", "peer_address"),
             known_addresses=self._inventory.addresses,
             start=a.start,
             end=a.end,
@@ -138,7 +143,7 @@ class ToolService:
         data = await self._backend.logs(services, a.start, a.end)
         return await asyncio.to_thread(
             summarise_logs,
-            data,
+            await asyncio.to_thread(_redacted, data, "message"),
             services=services,
             query=a.query,
             start=a.start,
@@ -147,8 +152,12 @@ class ToolService:
         )
 
     async def _list_changes(self, a: ListChangesArguments, services: list[str]) -> ChangeList:
-        data = await self._backend.changes(services, a.start, a.end)
+        data = _redacted(await self._backend.changes(services, a.start, a.end), "summary")
         return summarise_changes(data, services=services, start=a.start, end=a.end, step=a.step_seconds)
+
+
+def _redacted[D: (SpanData, LogData, ChangeData)](data: D, *columns: str) -> D:
+    return replace(data, frame=redact_columns(data.frame, columns))
 
 
 def _explain(error: ValidationError) -> str:

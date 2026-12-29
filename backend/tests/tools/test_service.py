@@ -7,7 +7,7 @@ import pytest
 from sre_agent.telemetry.replay import load_case
 from sre_agent.tools.results import ChangeList, LogSearch, MetricWindow, TraceSample
 from sre_agent.tools.service import TOOLS, ToolError, ToolService
-from tests.builders import BASE, log, logs, metrics, span, spans
+from tests.builders import BASE, changes, log, logs, metrics, span, spans
 from tests.telemetry.cases import write_case
 
 WINDOW = {"start": BASE, "end": BASE + 600}
@@ -72,3 +72,62 @@ async def test_an_unavailable_source_keeps_its_own_error_code(tmp_path: Path) ->
         await ToolService(case.inventory, case.backend).call("trace_sample", {"services": ["web"], **WINDOW})
     assert failed.value.code == "source_unavailable"
     assert failed.value.retryable
+
+
+SECRETS = ("ann@example.com", "4432-8015-6152-0454", "hunter2")
+LEAKY = "ann@example.com paid with 4432-8015-6152-0454, password=hunter2, and it failed"
+
+
+async def test_nothing_leaves_a_tool_unredacted(tmp_path: Path) -> None:
+    """Every text a source controls, in every tool that shows one."""
+    failing = {"error": True, "code": "Internal", "message": LEAKY}
+    case = load_case(
+        write_case(
+            tmp_path / "case",
+            spans=spans(
+                span("t", "a", "web", route=f"/pay/{LEAKY}", operation=LEAKY, **failing),
+                span(
+                    "t",
+                    "b",
+                    "web",
+                    parent="a",
+                    kind="client",
+                    peer="cart",
+                    operation=LEAKY,
+                    address=LEAKY,
+                    **failing,
+                ),
+            ),
+            logs=logs(log("cart", LEAKY, level="error")),
+            changes=changes(
+                {"at": BASE, "service": "cart", "kind": "config", "summary": LEAKY, "change_id": "c1"}
+            ),
+            coverage="recorded",
+        )
+    )
+    tools = ToolService(case.inventory, case.backend)
+    for tool in ("trace_sample", "search_logs", "list_changes"):
+        shown = (await tools.call(tool, {"services": ["cart", "web"], **WINDOW})).model_dump_json()
+        assert "[redacted:email]" in shown
+        assert "[redacted:card]" in shown
+        for secret in SECRETS:
+            assert secret not in shown, f"{tool} shows {secret}"
+
+
+async def test_a_secret_at_the_length_limit_is_not_left_half_visible(tmp_path: Path) -> None:
+    for padding in range(270, 330):
+        line = "x" * padding + " error: card 4432-8015-6152-0454 declined"
+        case = load_case(write_case(tmp_path / str(padding), logs=logs(log("cart", line, level="error"))))
+        found = await ToolService(case.inventory, case.backend).call(
+            "search_logs", {"services": ["cart"], **WINDOW}
+        )
+        assert "4432" not in found.model_dump_json()
+
+
+async def test_searching_for_a_secret_does_not_confirm_it(tmp_path: Path) -> None:
+    case = load_case(write_case(tmp_path / "case", logs=logs(log("cart", LEAKY, level="error"))))
+    tools = ToolService(case.inventory, case.backend)
+    for guess, matches in (("hunter2", 0), ("paid", 1)):
+        found = await tools.call("search_logs", {"services": ["cart"], "query": guess, **WINDOW})
+        assert isinstance(found, LogSearch)
+        assert sum(found.services[0].matches or []) == matches
