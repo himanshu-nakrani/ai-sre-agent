@@ -14,6 +14,7 @@ from sre_agent.db import jobs
 from sre_agent.db.evidence import load_evidence, save_step, stored_steps
 from sre_agent.db.incidents import Origin, accept_alert, investigate_again
 from sre_agent.db.pool import Conn, Pool, fetch_all
+from sre_agent.db.read import read_incident
 from sre_agent.db.tenants import add_environment, create_tenant
 from sre_agent.domain.alert import Alert
 from sre_agent.domain.inventory import Inventory, Service
@@ -122,6 +123,16 @@ async def test_another_investigation_collects_its_own_evidence(conn: Conn, job: 
     assert await save_step(conn, again, 0, 1, answered(*metric("web"))) == 4
     assert await ids(conn, job) == ["ev_0001", "ev_0002", "ev_0003", "ev_0004"]
     assert await ids(conn, again) == ["ev_0005", "ev_0006", "ev_0007", "ev_0008"], "ids are never reused"
+
+
+async def test_evidence_is_read_in_the_order_it_was_numbered(conn: Conn, job: jobs.Job) -> None:
+    await conn.execute("UPDATE incidents SET evidence_seq = 9998")
+    await save_step(conn, job, 0, 1, answered(*metric("web")))
+    numbered = ["ev_9999", "ev_10000", "ev_10001", "ev_10002"]
+    assert await ids(conn, job) == numbered
+    shown = await read_incident(conn, job.tenant_id, job.incident_id)
+    assert shown is not None
+    assert [o["evidence_id"] for o in shown["observations"]] == numbered
 
 
 async def test_a_failed_call_is_stored_with_its_reason(conn: Conn, job: jobs.Job) -> None:

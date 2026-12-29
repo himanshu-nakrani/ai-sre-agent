@@ -14,7 +14,6 @@ from uuid import UUID
 import pytest
 
 from sre_agent.agent.collect import ToolClient
-from sre_agent.db.evidence import load_evidence
 from sre_agent.db.incidents import Origin, accept_alert
 from sre_agent.db.pool import Pool, fetch_all, fetch_one
 from sre_agent.db.read import read_incident
@@ -134,6 +133,3 @@ async def shop(dsn: str, pool: Pool, tmp_path: Path) -> Shop:
         )
     settings = Settings(database_url=dsn, poll_seconds=0.05, lease_seconds=5)
     return Shop(dsn, pool, tenant, settings)
-
-
-__all__ = ["Shop", "Tools", "load_evidence"]

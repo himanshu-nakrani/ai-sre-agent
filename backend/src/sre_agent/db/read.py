@@ -99,7 +99,7 @@ async def read_incident(
         "partial, redacted FROM observations WHERE tenant_id = %s AND incident_id = %s "
         "AND job_id = coalesce(%s::uuid, (SELECT job_id FROM tool_calls WHERE tenant_id = %s "
         "                                 AND incident_id = %s ORDER BY seq DESC LIMIT 1)) "
-        "ORDER BY evidence_id",
+        "ORDER BY length(evidence_id), evidence_id",
         (*key, job, *key),
     )
     calls = await fetch_all(
