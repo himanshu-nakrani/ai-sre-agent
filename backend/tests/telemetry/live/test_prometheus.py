@@ -178,7 +178,10 @@ async def test_on_kubernetes_they_come_from_the_kubelet_and_cadvisor() -> None:
 async def test_an_error_status_under_a_new_name_is_not_taken_for_health() -> None:
     fake = Fake(
         shop(
-            called=[calls("payment", "UNSET", 60), ({"service_name": "payment", "status_code": "Error"}, [9])]
+            calls_total=[
+                calls("payment", "UNSET", 60),
+                ({"service_name": "payment", "status_code": "Error"}, [9]),
+            ]
         )
     )
     with pytest.raises(SourceUnavailable, match="statuses that are not known here"):
