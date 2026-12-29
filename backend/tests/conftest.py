@@ -57,9 +57,9 @@ def dsn(pg_template: str) -> Iterator[str]:
 def _fresh(server: str, options: str) -> Iterator[str]:
     name = f"t{next(_numbers)}"
     with psycopg.connect(server, autocommit=True) as admin:
-        admin.execute(f"CREATE DATABASE {name} {options}")  # type: ignore[arg-type]
+        admin.execute(f"CREATE DATABASE {name} {options}")
         yield _database(server, name)
-        admin.execute(f"DROP DATABASE {name} WITH (FORCE)")  # type: ignore[arg-type]
+        admin.execute(f"DROP DATABASE {name} WITH (FORCE)")
 
 
 @pytest.fixture

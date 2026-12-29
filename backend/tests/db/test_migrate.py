@@ -60,7 +60,7 @@ def test_every_table_with_tenant_data_is_keyed_by_tenant(dsn: str) -> None:
         assert first_key_column[table] == "tenant_id", table
 
 
-@pytest.mark.parametrize("table", ["events", "reports", "hypotheses"])
+@pytest.mark.parametrize("table", ["events", "tool_calls", "observations", "reports", "hypotheses"])
 def test_history_cannot_be_rewritten(dsn: str, table: str) -> None:
     with psycopg.connect(dsn) as conn, pytest.raises(psycopg.errors.RaiseException, match="append-only"):
-        conn.execute(f"UPDATE {table} SET tenant_id = tenant_id")  # type: ignore[arg-type]
+        conn.execute(f"UPDATE {table} SET tenant_id = tenant_id")

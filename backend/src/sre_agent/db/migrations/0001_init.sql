@@ -34,8 +34,7 @@ CREATE TABLE idempotency_keys (
   scope         text NOT NULL,           -- the endpoint, so one key cannot answer for two of them
   key           text NOT NULL,
   request_hash  bytea NOT NULL,
-  status        smallint NOT NULL,
-  response      jsonb NOT NULL,
+  response      jsonb,                   -- null only inside the transaction that is producing it
   created_at    timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (tenant_id, scope, key)
 );
@@ -96,6 +95,7 @@ CREATE TABLE jobs_outbox (
   id                   uuid NOT NULL DEFAULT gen_random_uuid() UNIQUE,
   incident_id          uuid NOT NULL,
   job_type             text NOT NULL,
+  ordinal              integer NOT NULL CHECK (ordinal > 0), -- first, second... investigation of this incident
   idempotency_key      text NOT NULL,
   state                text NOT NULL DEFAULT 'queued'
                          CHECK (state IN ('queued', 'running', 'waiting', 'succeeded', 'failed', 'cancelled')),
@@ -107,7 +107,9 @@ CREATE TABLE jobs_outbox (
   fence                bigint NOT NULL DEFAULT 0, -- grows with every claim; a write must present the current one
   cancel_requested_at  timestamptz,
   last_error           text,
+  trace_id             text NOT NULL,             -- follows the investigation from the request that asked for it
   created_at           timestamptz NOT NULL DEFAULT now(),
+  started_at           timestamptz,
   finished_at          timestamptz,
   PRIMARY KEY (tenant_id, id),
   UNIQUE (tenant_id, idempotency_key),
@@ -122,7 +124,8 @@ CREATE TABLE tool_calls (
   incident_id      uuid NOT NULL,
   seq              integer NOT NULL CHECK (seq > 0),
   job_id           uuid NOT NULL,
-  round            smallint NOT NULL,
+  step             smallint NOT NULL CHECK (step BETWEEN 0 AND 7), -- at most 8 calls per investigation
+  round            smallint NOT NULL CHECK (round IN (1, 2)),
   tool_name        text NOT NULL,
   reason           text NOT NULL,
   args_hash        bytea NOT NULL,
@@ -134,6 +137,7 @@ CREATE TABLE tool_calls (
   data_until       timestamptz,
   checkpointed_at  timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (tenant_id, incident_id, seq),
+  UNIQUE (tenant_id, job_id, step), -- a resumed investigation cannot record one step twice
   FOREIGN KEY (tenant_id, incident_id) REFERENCES incidents (tenant_id, id),
   FOREIGN KEY (tenant_id, job_id) REFERENCES jobs_outbox (tenant_id, id)
 );
@@ -280,6 +284,10 @@ BEGIN
 END $$;
 
 CREATE TRIGGER events_are_final BEFORE UPDATE OR DELETE ON events
+  FOR EACH STATEMENT EXECUTE FUNCTION refuse_change();
+CREATE TRIGGER tool_calls_are_final BEFORE UPDATE OR DELETE ON tool_calls
+  FOR EACH STATEMENT EXECUTE FUNCTION refuse_change();
+CREATE TRIGGER observations_are_final BEFORE UPDATE OR DELETE ON observations
   FOR EACH STATEMENT EXECUTE FUNCTION refuse_change();
 CREATE TRIGGER reports_are_final BEFORE UPDATE OR DELETE ON reports
   FOR EACH STATEMENT EXECUTE FUNCTION refuse_change();

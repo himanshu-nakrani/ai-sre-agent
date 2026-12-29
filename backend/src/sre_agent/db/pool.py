@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Mapping, Sequence
+from typing import Any, LiteralString
 
 from psycopg import AsyncConnection
 from psycopg.rows import DictRow, dict_row
@@ -21,6 +22,18 @@ def open_pool(dsn: str, *, max_size: int, schema: str = "public") -> Pool:
         "autocommit": True,
         "row_factory": dict_row,
         "prepare_threshold": 0,
-        "options": f"-c search_path={path}",
+        "options": f"-c search_path={path} -c timezone=UTC",
     }
     return AsyncConnectionPool(dsn, kwargs=kwargs, min_size=1, max_size=max_size, open=False, timeout=10)
+
+
+async def fetch_one(
+    conn: Conn, query: LiteralString, values: Sequence[Any] | Mapping[str, Any] = ()
+) -> DictRow | None:
+    return await (await conn.execute(query, values)).fetchone()
+
+
+async def fetch_all(
+    conn: Conn, query: LiteralString, values: Sequence[Any] | Mapping[str, Any] = ()
+) -> list[DictRow]:
+    return await (await conn.execute(query, values)).fetchall()
