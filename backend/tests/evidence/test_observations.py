@@ -1,0 +1,197 @@
+"""Tool results become observations: one claim each, with numbers, sample sizes and a stable identity."""
+
+import pytest
+
+from sre_agent.domain.windows import WindowSpec
+from sre_agent.evidence.observe import observe
+from sre_agent.telemetry.backend import ChangeData, LogData, MetricData, SpanData
+from sre_agent.tools.summarise import summarise_changes, summarise_logs, summarise_metrics, summarise_spans
+from tests.builders import BASE, changes, log, logs, metrics, span, spans
+
+SPEC = WindowSpec(onset=BASE + 30 * 60)
+GRID = {"start": SPEC.start, "end": SPEC.end, "step": SPEC.step}
+
+
+def metric_result(signal: str, before: float, after: float, *, until: int = 40 * 60, service: str = "cart"):  # type: ignore[no-untyped-def]
+    rows = [(t, service, signal, before if t < 30 * 60 else after) for t in range(0, until, 10)]
+    data = MetricData(metrics(*rows), resolution_s=10, latency_stat="p90", data_until=BASE + until - 10)
+    return summarise_metrics(data, services=[service], signals=[signal], **GRID)
+
+
+def test_a_rise_becomes_a_deviating_observation_with_its_numbers() -> None:
+    [obs] = observe(metric_result("cpu", 2.0, 40.0), SPEC)
+    assert (obs.source, obs.service, obs.signal, obs.verdict) == ("metric", "cart", "cpu", "deviating")
+    assert obs.first == SPEC.onset
+    assert obs.data["baseline"] == 2.0
+    assert obs.data["incident"] == 40.0
+    assert obs.sample_size == 240
+    assert not obs.partial
+    assert "2" in obs.summary
+    assert "40" in obs.summary
+    assert "10 of 10" in obs.summary
+
+
+def test_a_truncated_window_is_flagged_in_the_observation_itself() -> None:
+    [obs] = observe(metric_result("cpu", 2.0, 40.0, until=34 * 60), SPEC)
+    assert obs.partial
+    assert "incident window covers 4 of 10 buckets" in obs.data["notes"]
+    assert "partial" in obs.summary
+
+
+def test_the_same_question_gets_the_same_identity() -> None:
+    first, second = observe(metric_result("cpu", 2, 40), SPEC), observe(metric_result("cpu", 2, 40), SPEC)
+    assert first[0].source_event_id == second[0].source_event_id
+    other = observe(metric_result("memory", 2, 40), SPEC)
+    assert other[0].source_event_id != first[0].source_event_id
+
+
+def test_request_rate_is_context_and_never_a_symptom() -> None:
+    [obs] = observe(metric_result("request_rate", 10.0, 0.0), SPEC)
+    assert obs.verdict == "context"
+    assert "10" in obs.summary
+
+
+def checkout_trace(i: int, t: float, *, connect: bool):  # type: ignore[no-untyped-def]
+    root = span(f"t{i}", "a", "checkout", at=t, ms=50, error=not connect, code=None if connect else "13")
+    call = span(
+        f"t{i}",
+        "b",
+        "checkout",
+        parent="a",
+        kind="client",
+        peer="payment",
+        at=t,
+        ms=20,
+        error=not connect,
+        code=None if connect else "UNAVAILABLE",
+        message=None if connect else "dial tcp: lookup nowhere: no such host",
+        address="payment:50051" if connect else "nowhere:50051",
+    )
+    return [root, call, span(f"t{i}", "c", "payment", parent="b", at=t, ms=8)] if connect else [root, call]
+
+
+def test_an_unreachable_callee_yields_positive_and_inconclusive_evidence() -> None:
+    rows = [r for i in range(480) for r in checkout_trace(i, i * 5, connect=i * 5 < 30 * 60)]
+    result = summarise_spans(
+        SpanData(spans(*rows), data_until=SPEC.end), known_addresses={"payment": ("payment:50051",)}, **GRID
+    )
+    found = {(o.signal, o.service, o.peer): o for o in observe(result, SPEC)}
+
+    errors = found["call_errors", "payment", "checkout"]
+    assert errors.verdict == "deviating"
+    assert errors.data["failure_kind"] == "connection"
+    assert "no such host" in errors.summary
+
+    address = found["address_mismatch", "payment", "checkout"]
+    assert address.verdict == "deviating"
+    assert "nowhere:50051" in address.summary
+
+    missing = found["unmatched_calls", "payment", "checkout"]
+    assert missing.verdict == "context"
+    assert "inconclusive" in missing.summary
+
+
+def test_error_rates_need_enough_requests_to_mean_anything() -> None:
+    rows = [r for i in range(80) for r in checkout_trace(i, i * 30, connect=i * 30 < 30 * 60)]
+    result = summarise_spans(SpanData(spans(*rows), data_until=SPEC.end), known_addresses={}, **GRID)
+    errors = next(o for o in observe(result, SPEC) if o.signal == "call_errors")
+    assert errors.verdict == "insufficient", "two calls a minute cannot support an error rate"
+
+
+def test_own_failures_and_dependency_failures_are_separate_log_observations() -> None:
+    rows = [log("cart", "ok", at=t) for t in range(0, 40 * 60, 10)]
+    rows += [log("cart", "Unhandled exception", at=t, level="error") for t in range(30 * 60, 40 * 60, 5)]
+    result = summarise_logs(LogData(logs(*rows), data_until=SPEC.end), services=["cart"], query=None, **GRID)
+    found = {o.signal: o for o in observe(result, SPEC)}
+    assert found["error_logs"].verdict == "deviating"
+    assert "Unhandled exception" in found["error_logs"].summary
+    assert found["dependency_logs"].verdict == "healthy"
+
+
+def test_a_service_that_logged_nothing_supports_no_claim() -> None:
+    result = summarise_logs(
+        LogData(logs(log("cart", "ok")), data_until=SPEC.end), services=["cart", "ad"], query=None, **GRID
+    )
+    assert {o.verdict for o in observe(result, SPEC) if o.service == "ad"} == {"insufficient"}
+
+
+def test_changes_are_context_and_unrecorded_changes_say_so() -> None:
+    row = {
+        "at": SPEC.onset - 300,
+        "service": "cart",
+        "kind": "deploy",
+        "summary": "cart 1.4",
+        "change_id": "c1",
+    }
+    [obs] = observe(summarise_changes(ChangeData(changes(row)), services=["cart"], **GRID), SPEC)
+    assert (obs.source, obs.verdict, obs.first) == ("change", "context", SPEC.onset - 300)
+    assert "5 min before" in obs.summary
+
+    nothing = ChangeData(changes(row).clear(), coverage="not_recorded")
+    [obs] = observe(summarise_changes(nothing, services=["cart"], **GRID), SPEC)
+    assert obs.service is None
+    assert "not recorded" in obs.summary
+
+
+def test_an_address_that_was_always_unregistered_is_a_stale_list_not_a_fault() -> None:
+    rows = [r for i in range(480) for r in checkout_trace(i, i * 5, connect=True)]
+    result = summarise_spans(
+        SpanData(spans(*rows), data_until=SPEC.end), known_addresses={"payment": ("payment:9999",)}, **GRID
+    )
+    [obs] = [o for o in observe(result, SPEC) if o.signal == "address_mismatch"]
+    assert obs.verdict == "context"
+    assert "already in use before the incident" in obs.summary
+
+
+def test_errors_passed_up_by_a_callee_are_explained_but_never_scored_on_the_edge() -> None:
+    def failing(i: int, t: float, bad: bool):  # type: ignore[no-untyped-def]
+        return [
+            span(f"t{i}", "a", "web", at=t, ms=50, error=bad),
+            span(f"t{i}", "b", "web", parent="a", kind="client", peer="payment", at=t, ms=20, error=bad),
+            span(f"t{i}", "c", "payment", parent="b", at=t, ms=8, error=bad, code="13", message="bad token"),
+        ]
+
+    rows = [r for i in range(480) for r in failing(i, i * 5, i * 5 >= 30 * 60)]
+    result = summarise_spans(SpanData(spans(*rows), data_until=SPEC.end), known_addresses={}, **GRID)
+    found = {(o.signal, o.service, o.peer): o for o in observe(result, SPEC)}
+    assert found["call_errors", "payment", "web"].verdict == "healthy"
+    assert found["returned_errors", "payment", "web"].verdict == "context"
+    assert found["own_errors", "payment", None].verdict == "deviating"
+    assert "bad token" in found["own_errors", "payment", None].summary
+    assert found["own_errors", "web", None].verdict == "healthy"
+
+
+def test_a_service_running_two_versions_gets_its_errors_split_by_version() -> None:
+    rows = [
+        span(f"t{i}", "a", "cart", at=i * 5, version="1.5" if i >= 360 else "1.4", error=i >= 360)
+        for i in range(480)
+    ]
+    result = summarise_spans(SpanData(spans(*rows), data_until=SPEC.end), known_addresses={}, **GRID)
+    [obs] = [o for o in observe(result, SPEC) if o.signal == "version"]
+    assert obs.first == SPEC.onset
+    assert "1.4" in obs.summary
+    assert "120 of 120 requests failed" in obs.summary
+
+
+def test_a_sampled_trace_source_marks_every_trace_observation_partial() -> None:
+    rows = [r for i in range(480) for r in checkout_trace(i, i * 5, connect=True)]
+    result = summarise_spans(
+        SpanData(spans(*rows), data_until=SPEC.end, sampled=True), known_addresses={}, **GRID
+    )
+    seen = observe(result, SPEC)
+    assert seen
+    assert all(o.partial for o in seen)
+
+
+def test_a_missing_series_is_reported_as_missing_and_never_as_zero() -> None:
+    data = MetricData(metrics((0, "cart", "cpu", 1.0)), resolution_s=10, latency_stat="p90", data_until=BASE)
+    result = summarise_metrics(data, services=["cart"], signals=["cpu", "error_rate"], **GRID)
+    missing = next(o for o in observe(result, SPEC) if o.signal == "error_rate")
+    assert (missing.verdict, missing.sample_size, missing.partial) == ("insufficient", 0, True)
+    assert "no data" in missing.summary
+
+
+def test_a_result_on_another_grid_is_refused() -> None:
+    result = metric_result("cpu", 2, 40)
+    with pytest.raises(ValueError, match="different window"):
+        observe(result, WindowSpec(onset=SPEC.onset + 60))

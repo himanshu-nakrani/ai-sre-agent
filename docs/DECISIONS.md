@@ -83,16 +83,27 @@ The four terms are the spec's. Each is in [0, 1]:
 - **path_coverage**: share of failing call paths that touch the service. A path is a caller-to-callee edge, or a
   service's own processing. An edge fails when time or errors arise *on the edge*; errors passed up from a callee are
   counted where they started.
-- **corroboration**: share of available sources (metrics, traces, logs) in which the service itself deviates.
-- **counter_evidence**: share of the service's measured signals and paths that stayed healthy.
+- **corroboration**: share of available sources that point at the service. Metrics do when any signal of its own
+  deviates, logs when its own error lines rise, traces when at least half of its measured paths fail. A source that
+  failed is not counted as silent.
+- **counter_evidence**: healthy share of the service's signals, averaged per source, so ten healthy metrics cannot
+  drown out one failing path.
+
+Weights are 0.2, 0.3, 0.3 and 0.2, in that order. They were chosen by reasoning about the terms and then checked on dev.
+They were not grid-searched: with a 30-case dev set that would mostly fit noise.
 
 Why edges and not traces: when `recommendationservice` has a slow network, the largest client-side delay is on its calls
 to `productcatalogservice`. Counting traces blames the callee. Counting edges shows the callee is healthy from every
 other caller, while everything touching `recommendationservice` is slow.
 
-**Propagated symptoms.** A service's latency or error-rate deviation is not its own when every failing path that touches
-it also touches one of its callees. It then counts as counter-evidence. Without traces this cannot be decided, which is
-what makes a missing trace source load-bearing (SRE-03 AC1).
+**Propagated symptoms.** Latency and error rate can be passed on by something a service calls. They are not counted as
+the service's own when its own processing is not failing and either
+
+- every failing path that touches it leads to one and the same neighbour, and that neighbour looks no healthier, or
+- no failing path touches it, but one exists further down among the services it calls.
+
+Such a service gets no earliness and no corroboration, and its symptoms count as counter-evidence. Without traces this
+cannot be decided, which is what makes a missing trace source load-bearing (SRE-03 AC1).
 
 A log line reporting a failed RPC says a dependency failed. It never corroborates the service that wrote it.
 
@@ -121,3 +132,20 @@ with how often they matched in the baseline.
 
 Product name for `paymentUnreachable`: suspected service `payment` with `failure_mode: connectivity`. The spec's
 "payment path / connectivity to payment service" needs both halves, so the report has one extra field.
+
+## 8. What the reuse map promised and what is there
+
+Appendix B says to reuse four sibling projects. Reading them on 2026-12-29 showed that several of those parts do not
+exist, so v1 builds them:
+
+| Appendix B says | Found | v1 |
+|---|---|---|
+| Aegis: trajectory evals | none in the repo | `evals/trajectory.py` is written here |
+| Aegis: exact-action approvals | an approval has no target, stored expiry, approver, single use or audit row | not needed in v1; do not copy it for SRE-04 AC2 |
+| Aegis: durable runs | no worker lease or heartbeat | the outbox here has a lease with a fencing check |
+| Sourceful: citation-required answers | cited ids are never validated, and the verifier is off by default and fails open | the citation check here is mandatory and fails closed |
+| `llm-gateway`, `llm-eval-platform` | specs only, no code | v1 follows their written contracts and conventions |
+
+Patterns that did carry over: `FOR UPDATE SKIP LOCKED` with status-guarded updates, idempotency receipts with a request
+hash, one error envelope with a correlation id, a sequenced event log, a bounded MCP client, and tenant predicates
+inside the vector query.

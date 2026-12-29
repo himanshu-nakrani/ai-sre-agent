@@ -68,7 +68,7 @@ compare windows and rank services. A runner writes label-free predictions, and a
 
 ### Task 3: Observations and ranking
 
-**Files:** Create `src/sre_agent/evidence/observations.py`, `src/sre_agent/domain/ranking.py`; Test `tests/domain/test_ranking.py`, `tests/evidence/test_observations.py`
+**Files:** Create `src/sre_agent/domain/observation.py`, `src/sre_agent/evidence/observe.py`, `src/sre_agent/domain/ranking.py`; Test `tests/domain/test_ranking.py`, `tests/evidence/test_observations.py`
 
 **Interfaces — Consumes:** Task 1 `compare`, Task 2 results. **Produces:**
 - `Observation(source, source_event_id, service, peer, signal, verdict, first, last, summary, sample_size, partial, data)`

@@ -74,6 +74,7 @@ class Comparison:
     first: int | None  # start of the first abnormal bucket
     last: int | None  # end of the last abnormal bucket; None while the deviation is still running
     run: int  # consecutive abnormal buckets in the first sustained run
+    abnormal: int  # abnormal buckets inside the incident window, sustained or not
     baseline_buckets: int
     incident_buckets: int
     samples: int
@@ -115,16 +116,19 @@ def compare(
     before = [v for i, v in usable.items() if i < 0]
     during = [v for i, v in usable.items() if i >= 0]
     notes = _coverage_notes(values, samples, spec, len(before), len(during))
+    level = median(before) if before else 0.0
+    abnormal = sorted(i for i, v in usable.items() if margin.exceeded(v, level)) if before else []
 
     def result(verdict: Verdict, **found: float | int | None) -> Comparison:
         return Comparison(
             verdict=verdict,
-            baseline=median(before) if before else None,
+            baseline=level if before else None,
             incident=found.get("incident", median(during) if during else None),
             peak=max(during, default=None),
             first=_as_int(found.get("first")),
             last=_as_int(found.get("last")),
             run=int(found.get("run") or 0),
+            abnormal=sum(1 for i in abnormal if i >= 0),
             baseline_buckets=len(before),
             incident_buckets=len(during),
             samples=sum(samples),
@@ -134,8 +138,6 @@ def compare(
     if len(before) < MIN_BASELINE_BUCKETS:
         return result("insufficient")
 
-    level = median(before)
-    abnormal = sorted(i for i, v in usable.items() if margin.exceeded(v, level))
     # A fresh alert may have no full bucket after it yet; then the newest bucket is the place to look.
     must_reach = 0 if during else max(usable)
     sustained = next((r for r in _runs(abnormal) if len(r) >= MIN_RUN and r[-1] >= must_reach), None)
