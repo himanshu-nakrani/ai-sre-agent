@@ -98,6 +98,10 @@ class Shop:
         await self.run(self.worker(**changes), lambda: self.ended(incident))
         return await self.read(incident)
 
+    async def tidy(self) -> bool:
+        """Whether every finished investigation has given up its checkpoints."""
+        return (await self.one("SELECT count(*) AS n FROM checkpoints.checkpoints"))["n"] == 0
+
     async def ended(self, incident: UUID) -> bool:
         return (await self.one("SELECT state FROM incidents WHERE id = %s", incident))["state"] in FINAL
 

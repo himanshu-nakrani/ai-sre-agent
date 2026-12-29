@@ -63,6 +63,31 @@ async def test_a_killed_investigation_ends_as_if_nothing_had_happened(shop: Shop
 
 
 @pytest.mark.slow
+async def test_the_next_worker_removes_the_checkpoints_of_one_that_died_at_the_very_end(shop: Shop) -> None:
+    waiting, over = await shop.alert("waiting"), await shop.alert("over")
+    await shop.all(
+        "UPDATE jobs_outbox SET available_at = 'infinity' WHERE incident_id = %s RETURNING id", waiting
+    )
+    await crash(shop, "after_the_report")
+    assert await shop.ended(over)
+    assert not await shop.tidy()
+    kept = (
+        "INSERT INTO checkpoints.checkpoints SELECT id::text, '', 'c', NULL, 'x', '{}', '{}' FROM jobs_outbox"
+    )
+    await shop.all(kept + " WHERE incident_id = %s RETURNING thread_id", waiting)
+
+    async def only_the_unfinished_one_is_left() -> bool:
+        left = await shop.all(
+            "SELECT DISTINCT incident_id FROM jobs_outbox, checkpoints.checkpoints WHERE thread_id = id::text"
+        )
+        return [row["incident_id"] for row in left] == [waiting]
+
+    await shop.run(shop.worker(), only_the_unfinished_one_is_left, within=5)
+    for table in ("checkpoint_blobs", "checkpoint_writes"):
+        assert (await shop.one(f"SELECT count(*) AS n FROM checkpoints.{table}"))["n"] == 0
+
+
+@pytest.mark.slow
 async def test_an_investigation_that_kills_every_worker_is_given_up(shop: Shop) -> None:
     """A poisoned job must not take the fleet down forever."""
     incident = await shop.alert()

@@ -27,6 +27,7 @@ from sre_agent.db import jobs
 from sre_agent.db.investigations import (
     StoredLedger,
     begin,
+    forget,
     give_up,
     hand_back,
     postpone,
@@ -82,14 +83,15 @@ class Worker:
             open_pool(dsn, max_size=self._settings.db_connections) as pool,
             open_pool(dsn, max_size=most, schema=CHECKPOINT_SCHEMA) as checkpoints,
         ):
-            saver = AsyncPostgresSaver(checkpoints)
-            desk = _Desk(self.name, self._settings, self._open_tools, pool, saver, build_graph(saver))
+            graph = build_graph(AsyncPostgresSaver(checkpoints))
+            desk = _Desk(self.name, self._settings, self._open_tools, pool, graph)
             log.info("%s is ready for %d investigations at a time", self.name, most)
             await _until(self._stopping.wait(), self._take_jobs(desk, most))
             log.info("%s has stopped", self.name)
 
     async def _take_jobs(self, desk: _Desk, most: int) -> None:
         running: set[asyncio.Task[None]] = set()
+        await desk.tidy_up()  # after workers that died before they could
         try:
             while True:
                 job = await desk.next_job() if len(running) < most else None
@@ -116,14 +118,12 @@ class _Desk:
         settings: Settings,
         open_tools: OpenTools,
         pool: Pool,
-        saver: AsyncPostgresSaver,
         graph: Graph,
     ) -> None:
         self._name = name
         self._settings = settings
         self._open_tools = open_tools
         self._pool = pool
-        self._saver = saver
         self._graph = graph
 
     async def next_job(self) -> Job | None:
@@ -150,7 +150,7 @@ class _Desk:
             await self._record(job, self._after_failure(job, type(e).__name__))
         else:
             log.info("finished %s", job.incident_id)
-            await self._forget(job)
+        await self.tidy_up(job)
 
     async def _attempt(self, job: Job) -> None:
         """Up to ``max_attempts`` full tries, then one that only writes up what is stored, then no more."""
@@ -209,12 +209,11 @@ class _Desk:
         except psycopg.Error:
             log.exception("could not record how the attempt at %s ended", job.incident_id)
 
-    async def _forget(self, job: Job) -> None:
-        """The checkpoints have done their work: the evidence, the report and the events tell the story."""
+    async def tidy_up(self, job: Job | None = None) -> None:
         try:
-            await self._saver.adelete_thread(str(job.id))
+            await forget(self._pool, job)
         except psycopg.Error:
-            log.warning("could not delete the checkpoints of %s", job.incident_id, exc_info=True)
+            log.warning("could not delete old checkpoints; the next worker to start will", exc_info=True)
 
     @asynccontextmanager
     async def _tools(self, environment: Environment) -> AsyncIterator[ToolClient]:

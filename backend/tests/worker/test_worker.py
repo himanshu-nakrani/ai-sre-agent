@@ -246,7 +246,8 @@ async def test_a_worker_that_is_stopped_hands_its_work_back(shop: Shop) -> None:
 
 
 async def test_several_investigations_run_at_once_but_not_more_than_allowed(shop: Shop) -> None:
-    active, most = 0, 0
+    active = most = 0
+    together = asyncio.Event()
 
     async def before(tool: str, real: Real) -> ToolResult:
         nonlocal active, most
@@ -254,7 +255,10 @@ async def test_several_investigations_run_at_once_but_not_more_than_allowed(shop
             return await real()
         active += 1
         most = max(most, active)
-        await asyncio.sleep(0.1)
+        if active == 3:
+            together.set()
+        await together.wait()  # the first three wait for each other, however slow the machine is
+        await asyncio.sleep(0.02)  # and leave time for a fourth, which must not come
         active -= 1
         return await real()
 
@@ -271,8 +275,12 @@ async def test_several_investigations_run_at_once_but_not_more_than_allowed(shop
 
 
 async def test_the_checkpoints_are_gone_once_the_report_is_saved(shop: Shop) -> None:
-    await shop.finish(await shop.alert())
-    assert (await shop.one("SELECT count(*) AS n FROM checkpoints.checkpoints"))["n"] == 0
+    incident = await shop.alert()
+
+    async def ended_and_tidy() -> bool:
+        return await shop.ended(incident) and await shop.tidy()
+
+    await shop.run(shop.worker(), ended_and_tidy)
 
 
 async def test_a_worker_waits_for_a_database_that_is_not_there_yet(shop: Shop) -> None:

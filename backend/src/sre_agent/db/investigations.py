@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from sre_agent.db import events, incidents, jobs, reports
 from sre_agent.db.evidence import load_evidence, save_step, stored_steps
 from sre_agent.db.jobs import Job
-from sre_agent.db.pool import Conn, Pool, fetch_one
+from sre_agent.db.pool import Conn, Pool, fetch_all, fetch_one
 from sre_agent.db.tenants import Environment, load_environment
 from sre_agent.domain.alert import Alert
 from sre_agent.domain.report import Report
@@ -148,6 +148,25 @@ async def stop(pool: Pool, job: Job, worker: str) -> None:
 async def give_up(pool: Pool, job: Job, worker: str, *, error: str) -> None:
     """Not even a partial report could be written (SPEC §9)."""
     await _end(pool, job, worker, "failed", error)
+
+
+async def forget(pool: Pool, job: Job | None = None) -> None:
+    """Delete the checkpoints of this investigation if it is over, or of all that are.
+
+    The evidence, the report and the events tell its story from then on.
+    """
+    async with pool.connection() as conn, conn.transaction():
+        over = await fetch_all(
+            conn,
+            "SELECT DISTINCT c.thread_id FROM checkpoints.checkpoints c "
+            "JOIN jobs_outbox j ON j.id::text = c.thread_id WHERE j.finished_at IS NOT NULL "
+            "AND (%(id)s::uuid IS NULL OR (j.tenant_id = %(tenant)s AND j.id = %(id)s))",
+            {"id": job and job.id, "tenant": job and job.tenant_id},
+        )
+        threads = [row["thread_id"] for row in over]
+        await conn.execute("DELETE FROM checkpoints.checkpoint_writes WHERE thread_id = ANY(%s)", (threads,))
+        await conn.execute("DELETE FROM checkpoints.checkpoint_blobs WHERE thread_id = ANY(%s)", (threads,))
+        await conn.execute("DELETE FROM checkpoints.checkpoints WHERE thread_id = ANY(%s)", (threads,))
 
 
 async def _end(pool: Pool, job: Job, worker: str, state: jobs.Final, error: str | None = None) -> None:
