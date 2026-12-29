@@ -90,7 +90,10 @@ The four terms are the spec's. Each is in [0, 1]:
   drown out one failing path.
 
 Weights are 0.2, 0.3, 0.3 and 0.2, in that order. They were chosen by reasoning about the terms and then checked on dev.
-They were not grid-searched: with a 30-case dev set that would mostly fit noise.
+They were not grid-searched: with a 30-case dev set that would mostly fit noise. They also barely matter there. Checked
+once on dev, every one of the 256 combinations of 0.1, 0.2, 0.3 and 0.4 gives the same 30/30, so the structure of the
+terms does the work. Removing a source costs more: 29/30 without metrics, 28/30 without traces, 30/30 without logs.
+Dev results describe the data the rules were written against. They are not evidence for the locked gate.
 
 Why edges and not traces: when `recommendationservice` has a slow network, the largest client-side delay is on its calls
 to `productcatalogservice`. Counting traces blames the callee. Counting edges shows the callee is healthy from every
