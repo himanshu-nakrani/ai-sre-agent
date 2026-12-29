@@ -1,0 +1,56 @@
+"""What an arm said about a case. Written without the label; the scorer adds that later."""
+
+from __future__ import annotations
+
+from decimal import Decimal
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict
+
+
+class RankedService(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    service: str
+    score: float
+    terms: dict[str, float] = {}
+    propagated_from: str | None = None
+
+
+class Prediction(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    case_id: str
+    arm: str
+    run_id: str
+    state: Literal["complete", "partial", "insufficient_evidence", "failed"]
+    suspected_service: str | None
+    failure_mode: str | None = None
+    candidates: list[RankedService] = []
+    failed_sources: list[str] = []
+    tool_calls: int = 0
+    rounds: int = 1
+    invalid_citations: int = 0  # cited ids that are not in the observation store
+    wall_ms: int
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cost_usd: Decimal = Decimal(0)
+    error: str | None = None
+
+
+def append_prediction(path: Path, prediction: Prediction) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as f:
+        f.write(prediction.model_dump_json() + "\n")
+
+
+def read_predictions(path: Path) -> list[Prediction]:
+    return [Prediction.model_validate_json(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def latest_run(data_dir: Path, split: str, arm: str) -> Path:
+    runs = sorted((data_dir / "runs" / split / arm).glob("*.jsonl"))
+    if not runs:
+        raise FileNotFoundError(f"arm {arm!r} has not been run on the {split} split")
+    return runs[-1]
