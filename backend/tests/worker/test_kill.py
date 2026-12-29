@@ -95,7 +95,7 @@ async def test_a_worker_that_wakes_up_too_late_changes_nothing(shop: Shop) -> No
 
     shop.tools.before = before
     incident = await shop.alert()
-    slow = shop.worker(name="slow", lease_seconds=600)
+    slow = shop.worker(name="slow", lease_seconds=600, concurrency=1)  # or it might take its own job back
     working = asyncio.create_task(slow.run())
     await paused.wait()
     await shop.all("UPDATE jobs_outbox SET lease_until = now() - interval '1 second' RETURNING id")

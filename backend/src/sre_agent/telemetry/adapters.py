@@ -7,9 +7,9 @@ from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Annotated, Any
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import AfterValidator, BaseModel, ConfigDict, DirectoryPath
 
 from sre_agent.telemetry.backend import TelemetryBackend
 from sre_agent.telemetry.replay import load_case
@@ -20,7 +20,8 @@ class _Settings(BaseModel):
 
 
 class ReplaySettings(_Settings):
-    folder: Path  # a case folder, as `sre-agent eval export` writes them
+    # A case folder, as `sre-agent eval export` writes them. Absolute, because the worker runs elsewhere.
+    folder: Annotated[DirectoryPath, AfterValidator(Path.resolve)]
 
 
 @asynccontextmanager

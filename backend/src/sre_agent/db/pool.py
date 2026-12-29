@@ -15,16 +15,26 @@ Pool = AsyncConnectionPool[Conn]
 CHECKPOINT_SCHEMA = "checkpoints"
 
 
-def open_pool(dsn: str, *, max_size: int, schema: str = "public") -> Pool:
-    """A pool to use as an async context manager. pgvector's types live in ``public``."""
-    path = schema if schema == "public" else f"{schema},public"
-    kwargs: dict[str, Any] = {
+def _how(schema: str) -> dict[str, Any]:
+    path = schema if schema == "public" else f"{schema},public"  # pgvector's types live in ``public``
+    return {
         "autocommit": True,
         "row_factory": dict_row,
         "prepare_threshold": 0,
         "options": f"-c search_path={path} -c timezone=UTC",
     }
-    return AsyncConnectionPool(dsn, kwargs=kwargs, min_size=1, max_size=max_size, open=False, timeout=10)
+
+
+def open_pool(dsn: str, *, max_size: int, schema: str = "public") -> Pool:
+    """A pool to use as an async context manager."""
+    return AsyncConnectionPool(
+        dsn, kwargs=_how(schema), min_size=1, max_size=max_size, open=False, timeout=10
+    )
+
+
+async def connect(dsn: str) -> Conn:
+    """One connection, for a command that does one thing and ends."""
+    return await AsyncConnection.connect(dsn, **_how("public"))
 
 
 async def fetch_one(
