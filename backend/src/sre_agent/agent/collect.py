@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from collections.abc import Mapping
 from typing import Any, Literal, Protocol
@@ -18,6 +19,7 @@ from sre_agent.tools.service import ToolError
 log = logging.getLogger(__name__)
 
 TOOL_TIMEOUT_S = 10.0
+OUT_OF_TIME = "time_budget"  # the investigation's limit, not the tool's
 _REFUSALS = frozenset({"unknown_tool", "invalid_arguments", "service_not_in_inventory"})
 
 
@@ -38,7 +40,9 @@ def default_steps(spec: WindowSpec, inventory: Inventory) -> list[Step]:
     return [Step(tool=tool, args=args) for tool in SOURCE_OF]
 
 
-async def run_step(client: ToolClient, step: Step, spec: WindowSpec, *, timeout_s: float) -> Outcome:
+async def run_step(
+    client: ToolClient, step: Step, spec: WindowSpec, *, timeout_s: float, time_left_s: float = math.inf
+) -> Outcome:
     """Run one call. Whatever goes wrong becomes part of the record instead of ending the investigation."""
     began = time.monotonic()
 
@@ -54,11 +58,15 @@ async def run_step(client: ToolClient, step: Step, spec: WindowSpec, *, timeout_
             retryable=retry,
         )
 
+    if time_left_s <= 0:
+        return failed("timeout", OUT_OF_TIME, "the investigation had no time left for this call", False)
     try:
-        async with asyncio.timeout(timeout_s):
+        async with asyncio.timeout(min(timeout_s, time_left_s)):
             result = await client.call(step.tool, step.args)
         observations = await asyncio.to_thread(observe, result, spec)
     except TimeoutError:
+        if time_left_s < timeout_s:
+            return failed("timeout", OUT_OF_TIME, "the investigation ran out of time during this call", False)
         return failed("timeout", "timeout", f"no answer within {timeout_s:g} s", True)
     except ToolError as e:
         return failed("rejected" if e.code in _REFUSALS else "error", e.code, str(e), e.retryable)

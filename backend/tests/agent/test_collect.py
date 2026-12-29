@@ -68,3 +68,10 @@ async def test_an_unexpected_crash_in_a_source_does_not_end_the_investigation() 
     outcome = await run_step(Client(RuntimeError("secret connection string")), STEP, SPEC, timeout_s=1)
     assert (outcome.status, outcome.error_code) == ("error", "internal_error")
     assert "secret" not in (outcome.message or "")
+
+
+async def test_the_investigation_can_run_out_of_time_before_the_tool_does() -> None:
+    during = await run_step(Client(), STEP, SPEC, timeout_s=10, time_left_s=0.05)
+    assert (during.status, during.error_code, during.retryable) == ("timeout", "time_budget", False)
+    never_started = await run_step(Client(RuntimeError("called")), STEP, SPEC, timeout_s=10, time_left_s=0)
+    assert (never_started.status, never_started.error_code) == ("timeout", "time_budget")

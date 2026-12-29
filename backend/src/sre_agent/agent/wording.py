@@ -172,6 +172,8 @@ def _lead(found: Assessment, leader: Candidate) -> str:
 
 def _states(candidate: Candidate, since: int | None, *, first: bool = False) -> str:
     claim = "is the first service to fail" if first else "could have failed on its own"
+    if candidate.failure_mode == "connectivity":
+        claim = "cannot be reached"  # which says nothing about the service itself
     details = " ".join(o.summary for o in _most_telling(candidate))
     return f"{candidate.service} {claim}: {_SAYS[candidate.failure_mode]}, from {clock(since)}. {details}"
 

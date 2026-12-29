@@ -1,0 +1,174 @@
+"""Everything a worker writes, one transaction per function.
+
+Each one checks that the job is still this worker's, so one that lost its lease changes nothing. The incident,
+the job and the audit trail always change together.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+
+from sre_agent.db import events, incidents, jobs, reports
+from sre_agent.db.evidence import load_evidence, save_step, stored_steps
+from sre_agent.db.jobs import Job
+from sre_agent.db.pool import Conn, Pool, fetch_one
+from sre_agent.db.tenants import Environment, load_environment
+from sre_agent.domain.alert import Alert
+from sre_agent.domain.report import Report
+from sre_agent.domain.steps import Evidence, Outcome, Step
+
+
+@dataclass(frozen=True, slots=True)
+class Brief:
+    """What a worker is told before it starts."""
+
+    alert: Alert
+    environment: Environment
+
+
+async def begin(pool: Pool, worker: str, lease_seconds: float) -> Job | None:
+    """Take the next job, if there is one."""
+    async with pool.connection() as conn, conn.transaction():
+        job = await jobs.claim(conn, worker, lease_seconds)
+        if job is None:
+            return None
+        await incidents.set_state(conn, job.tenant_id, job.incident_id, "running")
+        kind = "investigation.started" if job.fence == 1 else "investigation.resumed"
+        await _record(conn, job, worker, kind, investigation=job.ordinal, attempt=job.attempts)
+        return job
+
+
+async def read_brief(pool: Pool, job: Job) -> Brief:
+    async with pool.connection() as conn:
+        row = await fetch_one(
+            conn,
+            "SELECT environment, fingerprint, service_hint, affected_route, severity, onset_at, "
+            "window_seconds FROM incidents WHERE tenant_id = %s AND id = %s",
+            (job.tenant_id, job.incident_id),
+        )
+        assert row is not None
+        environment = await load_environment(conn, job.tenant_id, row["environment"])
+    assert environment is not None  # a foreign key says so
+    return Brief(
+        alert=Alert(
+            fingerprint=row["fingerprint"],
+            service=row["service_hint"],
+            onset=int(row["onset_at"].timestamp()),
+            severity=row["severity"],
+            affected_route=row["affected_route"],
+            window_seconds=row["window_seconds"],
+        ),
+        environment=environment,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class StoredLedger:
+    """An investigation's record in the database, as the graph uses it."""
+
+    pool: Pool
+    job: Job
+    worker: str
+
+    async def plan(self, steps: Sequence[Step], round: int) -> None:
+        async with self.pool.connection() as conn, conn.transaction():
+            await jobs.hold(conn, self.job)
+            await self._record(conn, "investigation.planned", round=round, tools=[s.tool for s in steps])
+
+    async def stored_steps(self) -> set[int]:
+        async with self.pool.connection() as conn:
+            return await stored_steps(conn, self.job)
+
+    async def save(self, step: int, round: int, outcome: Outcome) -> None:
+        async with self.pool.connection() as conn, conn.transaction():
+            await jobs.hold(conn, self.job)
+            new = await save_step(conn, self.job, step, round, outcome)
+            if new is not None:
+                await self._record(
+                    conn,
+                    "evidence.saved",
+                    tool=outcome.step.tool,
+                    round=round,
+                    status=outcome.status,
+                    error_code=outcome.error_code,
+                    observations=new,
+                )
+
+    async def evidence(self) -> Evidence:
+        async with self.pool.connection() as conn:
+            return await load_evidence(conn, self.job)
+
+    async def conclude(self, report: Report, first_abnormal: int | None) -> None:
+        """The report, the incident's outcome and the end of the job, together or not at all."""
+        async with self.pool.connection() as conn, conn.transaction():
+            await jobs.hold(conn, self.job)
+            revision = await reports.save_report(conn, self.job, report)
+            await jobs.finish(conn, self.job, "succeeded")
+            await conn.execute(
+                "UPDATE incidents SET first_abnormal_at = coalesce(%s, first_abnormal_at) "
+                "WHERE tenant_id = %s AND id = %s",
+                (
+                    None if first_abnormal is None else datetime.fromtimestamp(first_abnormal, UTC),
+                    self.job.tenant_id,
+                    self.job.incident_id,
+                ),
+            )
+            await incidents.set_state(conn, self.job.tenant_id, self.job.incident_id, "succeeded")
+            await self._record(
+                conn, "report.saved", revision=revision, state=report.state, cut_short=report.cut_short
+            )
+            await self._record(conn, "investigation.succeeded", revision=revision)
+
+    async def _record(self, conn: Conn, type: str, **payload: object) -> None:
+        await _record(conn, self.job, self.worker, type, **payload)
+
+
+async def postpone(pool: Pool, job: Job, worker: str, *, delay_seconds: float, error: str) -> None:
+    async with pool.connection() as conn, conn.transaction():
+        await jobs.hold(conn, job)  # a cancelled job is not worth another try
+        await jobs.retry_later(conn, job, delay_seconds, error)
+        await _wait(conn, job, worker, reason=error, retry_in_seconds=round(delay_seconds))
+
+
+async def hand_back(pool: Pool, job: Job, worker: str) -> None:
+    """For a worker that is shutting down. Another one goes on from the last checkpoint."""
+    async with pool.connection() as conn, conn.transaction():
+        await jobs.hold(conn, job)
+        await jobs.release(conn, job)
+        await _wait(conn, job, worker, reason="worker_stopping", retry_in_seconds=0)
+
+
+async def stop(pool: Pool, job: Job, worker: str) -> None:
+    """Somebody cancelled it."""
+    await _end(pool, job, worker, "cancelled")
+
+
+async def give_up(pool: Pool, job: Job, worker: str, *, error: str) -> None:
+    """Not even a partial report could be written (SPEC §9)."""
+    await _end(pool, job, worker, "failed", error)
+
+
+async def _end(pool: Pool, job: Job, worker: str, state: jobs.Final, error: str | None = None) -> None:
+    async with pool.connection() as conn, conn.transaction():
+        await jobs.finish(conn, job, state, error)
+        await incidents.set_state(conn, job.tenant_id, job.incident_id, state)
+        await _record(conn, job, worker, f"investigation.{state}", **({"reason": error} if error else {}))
+
+
+async def _wait(conn: Conn, job: Job, worker: str, **payload: object) -> None:
+    await incidents.set_state(conn, job.tenant_id, job.incident_id, "waiting")
+    await _record(conn, job, worker, "investigation.postponed", attempt=job.attempts, **payload)
+
+
+async def _record(conn: Conn, job: Job, worker: str, type: str, **payload: object) -> None:
+    await events.append(
+        conn,
+        tenant_id=job.tenant_id,
+        incident_id=job.incident_id,
+        type=type,
+        actor=worker,
+        trace_id=job.trace_id,
+        payload=payload,
+    )

@@ -163,6 +163,17 @@ async def retry_later(conn: Conn, job: Job, delay_seconds: float, error: str) ->
     _still_ours(done.rowcount == 1, cancelled=False)
 
 
+async def release(conn: Conn, job: Job) -> None:
+    """Hand the job back because this worker is stopping. The job is not to blame, so it costs no attempt."""
+    done = await conn.execute(
+        "UPDATE jobs_outbox SET state = 'waiting', attempts = attempts - 1, available_at = now(), "
+        "lease_owner = NULL, lease_until = NULL "
+        "WHERE tenant_id = %s AND id = %s AND fence = %s AND state = 'running'",
+        (job.tenant_id, job.id, job.fence),
+    )
+    _still_ours(done.rowcount == 1, cancelled=False)
+
+
 def _still_ours(held: bool, cancelled: bool) -> None:
     if not held:
         raise LeaseLost
