@@ -35,7 +35,7 @@ def test_a_truncated_window_is_flagged_in_the_observation_itself() -> None:
     [obs] = observe(metric_result("cpu", 2.0, 40.0, until=34 * 60), SPEC)
     assert obs.partial
     assert "incident window covers 4 of 10 buckets" in obs.data["notes"]
-    assert "partial" in obs.summary
+    assert "4 of 4 incident buckets" in obs.summary
 
 
 def test_the_same_question_gets_the_same_identity() -> None:

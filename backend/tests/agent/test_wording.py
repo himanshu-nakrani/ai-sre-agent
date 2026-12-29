@@ -1,0 +1,159 @@
+"""SRE-02 and SRE-03 as a reader sees them: the report a person gets when no model words it."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+
+import pytest
+
+from sre_agent.agent.wording import compose
+from sre_agent.domain.observation import Observation
+from sre_agent.domain.report import CutShort, Provenance, Report
+from tests.agent.test_assess import (
+    HEALTHY,
+    PAYMENT_ERRORS,
+    PAYMENT_UNREACHABLE,
+    SITUATIONS,
+    replaced,
+    run,
+)
+from tests.claims import SPEC, change, metric, numbered, obs
+
+MADE = Provenance(wall_time_ms=1200)
+
+
+def report(
+    observations: list[Observation], *, down: tuple[str, ...] = (), cut_short: CutShort | None = None
+) -> Report:
+    return compose(run(observations, down=down), provenance=MADE, cut_short=cut_short)
+
+
+def ids(observations: list[Observation], *signals: str, service: str) -> set[str]:
+    return {
+        o.evidence_id or "" for o in numbered(observations) if o.signal in signals and o.service == service
+    }
+
+
+def test_a_diagnosis_states_who_since_when_and_on_what_evidence() -> None:
+    """SRE-02 AC1 to AC3."""
+    said = report(PAYMENT_ERRORS)
+    assert (said.state, said.suspected_service, said.failure_mode) == (
+        "complete",
+        "payment",
+        "application_error",
+    )
+    assert said.fault_interval.start == datetime.fromtimestamp(SPEC.onset, UTC)
+    assert said.fault_interval.end is None
+    assert "payment" in said.hypothesis
+    assert ids(PAYMENT_ERRORS, "own_errors", "error_logs", "error_rate", service="payment") <= set(
+        said.evidence_ids
+    )
+    assert ids(PAYMENT_ERRORS, "cpu", "memory", service="payment") <= set(said.counter_evidence_ids)
+    assert said.alternatives or said.next_check
+
+
+@pytest.mark.parametrize("name", SITUATIONS)
+def test_every_cited_id_was_collected(name: str) -> None:
+    observations, down = SITUATIONS[name]
+    said = report(observations, down=down)
+    stored = {o.evidence_id for o in numbered(observations)}
+    cited = {*said.evidence_ids, *said.counter_evidence_ids}
+    for h in said.hypotheses:
+        cited |= {*h.evidence_ids, *h.counter_evidence_ids}
+    assert cited <= stored
+
+
+def test_an_abstention_names_no_service_as_the_cause() -> None:
+    """SRE-03 AC1 and AC2."""
+    slow = replaced(*(obs("metric", "latency", s, "deviating", ratio=3.0) for s in ("web", "checkout")))
+    said = report(slow, down=("trace_sample",))
+    assert (said.state, said.suspected_service, said.hypotheses) == ("insufficient_evidence", None, ())
+    assert said.failed_sources == ("trace_sample",)
+    assert said.next_check is not None
+    assert said.next_check.tool == "trace_sample"
+    for text in (said.hypothesis, *said.alternatives):
+        assert "web" not in text
+        assert "checkout" not in text
+
+
+def test_a_healthy_window_is_reported_as_such() -> None:
+    said = report(HEALTHY)
+    assert said.state == "insufficient_evidence"
+    assert "No service" in said.hypothesis
+
+
+def test_a_recent_change_is_only_a_hypothesis() -> None:
+    """SRE-02 AC4: it is listed, it ranks last, and it does not move the suspect."""
+    deploy = change("cart", -2)
+    said = report([*PAYMENT_ERRORS, deploy])
+    assert said.suspected_service == "payment"
+    last = said.hypotheses[-1]
+    assert (last.service, last.confidence_band) == ("cart", "low")
+    assert last.rank == len(said.hypotheses) > 1
+    assert last.evidence_ids == tuple(ids([*PAYMENT_ERRORS, deploy], "deploy", service="cart"))
+    assert "release 14" not in said.hypothesis
+
+
+def test_a_change_that_an_observation_ties_to_the_fault_joins_the_leading_hypothesis() -> None:
+    deploy = change("payment", -2, version="v2")
+    observations = [*PAYMENT_ERRORS, deploy]
+    said = report(observations)
+    assert said.hypotheses[0].service == "payment"
+    assert "release 14" in said.hypothesis
+    assert "Timing alone" not in said.hypothesis, "here there is more than timing"
+    assert ids(observations, "deploy", service="payment") <= set(said.evidence_ids)
+    assert not any("release 14" in a for a in said.alternatives)
+
+
+def test_an_unreachable_service_carries_the_caveat_about_missing_spans() -> None:
+    """SPEC §3.2: the connection error and the address are the evidence, the missing spans are not."""
+    said = report(PAYMENT_UNREACHABLE)
+    assert (said.suspected_service, said.failure_mode) == ("payment", "connectivity")
+    assert "inconclusive" in said.hypothesis
+    assert ids(
+        PAYMENT_UNREACHABLE, "call_errors", "address_mismatch", "unmatched_calls", service="payment"
+    ) <= set(said.evidence_ids)
+
+
+def test_the_runner_up_is_an_alternative_with_a_reason() -> None:
+    both = [*PAYMENT_ERRORS, *[o for o in metric("email", ("memory",), at=4) if o.verdict == "deviating"]]
+    said = report(both)
+    # Its largest shortfall: 0.3 for path coverage, against 0.2 for corroboration and 0.08 for being later.
+    assert any("email" in a and "fewer of the failing calls touch it" in a for a in said.alternatives)
+    assert [h.service for h in said.hypotheses] == ["payment", "email"]
+    assert all(h.alternative_or_missing_check for h in said.hypotheses)
+
+
+def test_a_service_that_only_passes_the_failure_on_is_no_rival_explanation() -> None:
+    observations = replaced(
+        obs("trace", "call_latency", "payment", "deviating", peer="checkout"),
+        obs("trace", "own_latency", "payment", "deviating"),
+        obs("metric", "latency", "payment", "deviating", ratio=4.0),
+        obs("metric", "latency", "checkout", "deviating", ratio=3.0),
+    )
+    said = report(observations)
+    assert said.suspected_service == "payment"
+    assert [h.service for h in said.hypotheses] == ["payment"]
+    assert any(c.service == "checkout" and c.propagated_from == "payment" for c in said.candidates)
+    assert "checkout" in said.hypothesis, "a reader sees the alerting service explained"
+
+
+def test_a_source_that_failed_is_named_as_a_missing_check() -> None:
+    said = report(PAYMENT_ERRORS, down=("search_logs",))
+    assert said.suspected_service == "payment"
+    assert said.failed_sources == ("search_logs",)
+    assert any("search_logs" in a for a in said.alternatives)
+
+
+def test_an_investigation_that_was_cut_short_is_marked_partial() -> None:
+    assert report(PAYMENT_ERRORS, cut_short="time_budget").state == "partial"
+    empty = report([], down=("metric_window", "trace_sample", "search_logs", "list_changes"))
+    assert empty.state == "insufficient_evidence"
+
+
+def test_the_whole_ranking_is_kept_with_its_arithmetic() -> None:
+    said = report(PAYMENT_ERRORS)
+    top = said.candidates[0]
+    assert top.service == "payment"
+    total = 0.2 * top.earliness + 0.3 * top.path_coverage + 0.3 * top.corroboration
+    assert top.score == pytest.approx(total - 0.2 * top.counter_evidence, abs=1e-3)

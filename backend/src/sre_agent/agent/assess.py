@@ -34,6 +34,7 @@ class Assessment:
     first_abnormal: int | None  # on the path the alert is about
     linked: tuple[Observation, ...]  # changes and version splits that an observation ties to the leader
     unlinked: tuple[Observation, ...]  # changes with nothing but their timing against them
+    context: tuple[Observation, ...]  # what was seen but is not evidence for or against anyone
     silent: Mapping[str, str]  # tools that gave no usable evidence, and why
     next_check: NextCheck
     warnings: tuple[str, ...]
@@ -61,6 +62,7 @@ def assess(alert: Alert, inventory: Inventory, evidence: Evidence, *, now: int) 
         first_abnormal=first_abnormal,
         linked=linked,
         unlinked=tuple(o for o in changes if o not in linked),
+        context=tuple(o for o in seen if o.verdict == "context" and o.source != "change"),
         silent=silent,
         next_check=_next_check(ranked, doubt, linked, silent, seen, spec, inventory),
         warnings=_warnings(evidence, spec, now),

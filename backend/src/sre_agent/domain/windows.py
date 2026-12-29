@@ -178,10 +178,9 @@ def _coverage_notes(
         ("incident", slice(spec.baseline, None), during, spec.incident),
     ):
         measured = sum(1 for v, n in zip(values[part], samples[part], strict=True) if v is not None and n > 0)
-        thin = measured - used
-        if thin:
-            notes.append(f"{thin} of {total} {name} buckets had too few samples")
         if measured < total:
             covers = "baseline" if name == "baseline" else "incident window"
             notes.append(f"{covers} covers {measured} of {total} buckets")
+        if thin := measured - used:
+            notes.append(f"{thin} of {total} {name} buckets had too few samples")
     return tuple(notes)

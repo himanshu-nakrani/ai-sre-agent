@@ -52,7 +52,8 @@ def quantity(value: float | None, unit: str) -> str:
             if value >= size:
                 return f"{value / size:.3g} {name}{rate}"
         return f"{value:.3g} B{rate}"
-    return f"{value:.3g} {unit}" if value < 1000 else f"{value:,.0f} {unit}"
+    number = f"{value:.3g}" if value < 1000 else f"{value:,.0f}"
+    return number if unit == "open sockets" else f"{number} {unit}"
 
 
 def clip(text: str | None) -> str:

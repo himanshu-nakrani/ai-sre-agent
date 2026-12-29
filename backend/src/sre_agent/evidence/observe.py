@@ -489,13 +489,12 @@ def _compared(
         text = f"{subject} stayed normal: {during}, baseline {before}"
     else:
         text = f"{subject} cannot be judged"
-    partial = f" (partial: {'; '.join(found.notes)})" if found.notes else ""
     return _claim(
         source,
         signal,
         service,
         found.verdict,
-        f"{text}{partial}.",
+        f"{text}.",
         spec,
         peer=peer,
         first=found.first,
