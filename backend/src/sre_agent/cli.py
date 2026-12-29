@@ -15,13 +15,22 @@ from uuid import UUID
 
 import psycopg
 import uvicorn
+from mcp import stdio_server
 from psycopg import errors
 from pydantic import ValidationError
 
 from sre_agent.api.app import create_app
 from sre_agent.db.migrate import MigrationError, migrate
 from sre_agent.db.pool import Conn, connect
-from sre_agent.db.tenants import Role, add_environment, create_tenant, find_tenant, issue_key, revoke_key
+from sre_agent.db.tenants import (
+    Role,
+    add_environment,
+    create_tenant,
+    find_tenant,
+    issue_key,
+    load_environment,
+    revoke_key,
+)
 from sre_agent.domain.inventory import Inventory
 from sre_agent.evals.export import export_split
 from sre_agent.evals.guard import REPO, Guard, LockedSplitError
@@ -30,7 +39,7 @@ from sre_agent.evals.run import ARMS, run_split
 from sre_agent.evals.score import load_key, render, score
 from sre_agent.settings import Settings
 from sre_agent.telemetry.adapters import check_settings
-from sre_agent.worker.main import serve
+from sre_agent.worker.main import open_server, serve
 
 
 class Refused(Exception):
@@ -74,6 +83,11 @@ def _add_product(commands: Any) -> None:
     command = commands.add_parser("worker", help="investigate queued incidents until told to stop")
     command.set_defaults(run=_worker)
 
+    command = commands.add_parser("mcp", help="serve an environment's four tools to an MCP client over stdio")
+    command.add_argument("--tenant", required=True)
+    command.add_argument("--environment", required=True)
+    command.set_defaults(run=lambda args: asyncio.run(_mcp(args)))
+
 
 def _migrate(args: argparse.Namespace) -> None:
     applied = asyncio.run(migrate(_settings().database_url))
@@ -86,6 +100,15 @@ def _api(args: argparse.Namespace) -> None:
 
 def _worker(args: argparse.Namespace) -> None:
     asyncio.run(serve(_settings()))
+
+
+async def _mcp(args: argparse.Namespace) -> None:
+    async with await connect(_settings().database_url) as conn:
+        environment = await load_environment(conn, await _tenant(conn, args.tenant), args.environment)
+    if environment is None:
+        raise Refused(f"{args.tenant!r} has no environment {args.environment!r}")
+    async with open_server(environment) as server, stdio_server() as (reader, writer):
+        await server.run(reader, writer, server.create_initialization_options())
 
 
 def _settings() -> Settings:

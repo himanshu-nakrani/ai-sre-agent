@@ -43,11 +43,11 @@ the existing `TelemetryBackend` protocol, so nothing above the adapter boundary 
 Placeholders look like `[redacted:email]`. Rules use only syntax that Python and Rust regular expressions share, so
 polars can pick out the few lines worth rewriting.
 
-- [ ] Tests: each rule on a real-looking line; card numbers need a valid check digit and a known grouping; UUIDs, trace
+- [x] Tests: each rule on a real-looking line; card numbers need a valid check digit and a known grouping; UUIDs, trace
   ids, timestamps, addresses and "Invalid token" stay; running twice changes nothing; the quick filter never skips a line
   the rules would change; the shop's `Charge` request keeps its amount and loses number, CVV and expiry.
-- [ ] `ToolService` redacts messages, status messages, operations, routes, addresses and change summaries as they arrive.
-- [ ] `Observation.redacted` is true exactly when a placeholder is in what it shows.
+- [x] `ToolService` redacts messages, status messages, operations, routes, addresses and change summaries as they arrive.
+- [x] `Observation.redacted` is true exactly when a placeholder is in what it shows.
 
 ### Task 2: MCP server and client
 
@@ -57,7 +57,7 @@ Test `tests/tools/test_mcp.py`, `tests/test_cli.py`
 **Produces:** `build_server(service: ToolService, name: str) -> Server`, `connect(server) -> AsyncIterator[ToolClient]`,
 `sre-agent mcp --tenant T --environment E` (stdio).
 
-- [ ] Tests: the list is exactly the four tools, all marked read-only, with input and output schemas; an answer over MCP
+- [x] Tests: the list is exactly the four tools, all marked read-only, with input and output schemas; an answer over MCP
   equals the direct answer; every `ToolError` keeps its code, message and retryability; a mutating or unknown tool is
   refused by the client and by the server; an unexpected failure shows no internals; a call that times out leaves the
   connection usable; the stdio command answers as the in-process server does.

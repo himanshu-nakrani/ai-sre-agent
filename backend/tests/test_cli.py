@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import signal
@@ -16,11 +17,15 @@ from typing import Any
 import httpx
 import psycopg
 import pytest
+from mcp import Client, StdioServerParameters
 from psycopg.rows import dict_row
 
 from sre_agent.cli import main
+from sre_agent.domain.windows import WindowSpec
 from sre_agent.telemetry.replay import load_case
+from sre_agent.tools.service import TOOLS, ToolService
 from tests.shop import write_shop
+from tests.telemetry.cases import ONSET
 
 
 @pytest.fixture
@@ -185,6 +190,43 @@ def test_a_wrong_environment_is_refused_in_words(
     assert complaint in said
     assert "hunter2" not in said
     assert rows(database, "SELECT 1 FROM environments") == []
+
+
+def test_serving_the_tools_needs_an_environment_that_exists(
+    database: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    main(["tenant", "create", "acme"])
+    capsys.readouterr()
+    assert main(["mcp", "--tenant", "acme", "--environment", "moon"]) == 1
+    said = capsys.readouterr()
+    assert said.err == "error: 'acme' has no environment 'moon'\n"
+    assert said.out == "", "standard output belongs to the protocol"
+
+
+@pytest.mark.slow
+def test_any_mcp_client_can_use_the_tools_of_an_environment(database: str, shop: Path) -> None:
+    main(["tenant", "create", "acme"])
+    main(adding(shop))
+    command = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "sre_agent.cli", "mcp", "--tenant", "acme", "--environment", "shop"],
+        env={"SRE_DATABASE_URL": database},
+    )
+    spec = WindowSpec(onset=ONSET)
+    asked = {"services": ["payment"], "query": "Invalid token", "start": spec.onset, "end": spec.end}
+
+    async def use() -> tuple[list[str], Any, Any]:
+        async with Client(command) as client:
+            names = [tool.name for tool in (await client.list_tools()).tools]
+            refused = await client.call_tool("search_logs", asked | {"services": ["billing"]})
+            return names, refused, await client.call_tool("search_logs", asked)
+
+    names, refused, answer = asyncio.run(use())
+    assert names == list(TOOLS)
+    assert refused.is_error
+    case = load_case(shop)
+    direct = asyncio.run(ToolService(case.inventory, case.backend).call("search_logs", asked))
+    assert answer.structured_content == direct.model_dump(mode="json")
 
 
 # --- the whole path ----------------------------------------------------------

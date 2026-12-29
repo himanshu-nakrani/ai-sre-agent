@@ -91,6 +91,10 @@ class ToolService:
             "list_changes": self._list_changes,
         }
 
+    @property
+    def services(self) -> tuple[str, ...]:
+        return self._inventory.names
+
     async def call(self, tool: str, args: Mapping[str, Any]) -> ToolResult:
         spec = TOOLS.get(tool)
         if spec is None:

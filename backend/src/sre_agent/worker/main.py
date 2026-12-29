@@ -20,6 +20,7 @@ from typing import Any
 
 import psycopg
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from mcp.server import Server
 
 from sre_agent.agent.collect import ToolClient
 from sre_agent.agent.graph import Graph, Investigation, build_graph, conclude, investigate
@@ -39,7 +40,9 @@ from sre_agent.db.pool import CHECKPOINT_SCHEMA, Pool, open_pool
 from sre_agent.db.tenants import Environment
 from sre_agent.settings import Settings
 from sre_agent.telemetry.adapters import open_backend
+from sre_agent.tools.client import connect
 from sre_agent.tools.results import ToolResult
+from sre_agent.tools.server import build_server
 from sre_agent.tools.service import ToolError, ToolService
 
 log = logging.getLogger(__name__)
@@ -51,9 +54,16 @@ OpenTools = Callable[[Environment], AbstractAsyncContextManager[ToolClient]]
 
 
 @asynccontextmanager
-async def open_tools(environment: Environment) -> AsyncIterator[ToolClient]:
+async def open_server(environment: Environment) -> AsyncIterator[Server[Any]]:
+    """The four tools, bound to one environment's telemetry and to the services it is known to have."""
     async with open_backend(environment.adapter, environment.config) as backend:
-        yield ToolService(environment.inventory, backend)
+        yield build_server(ToolService(environment.inventory, backend), environment.name)
+
+
+@asynccontextmanager
+async def open_tools(environment: Environment) -> AsyncIterator[ToolClient]:
+    async with open_server(environment) as server, connect(server) as tools:
+        yield tools
 
 
 class _NoTools:
