@@ -51,7 +51,7 @@ Tests run on the embedded Postgres from `pixeltable-pgserver`.
 **Produces:** `issue_key(conn, tenant_id, actor, role) -> str` (shown once), `Principal(tenant_id, actor, role)`,
 `authenticate(conn, header) -> Principal`; roles `source` (create), `viewer` (read), `commander` (all).
 
-- [ ] Tests: only a hash is stored; revoked, expired, malformed and wrong keys are all 401 with one message; a role
+- [x] Tests: only a hash is stored; revoked, expired, malformed and wrong keys are all 401 with one message; a role
   without the permission is 403.
 
 ### Task 3: Intake and correlation
@@ -62,7 +62,7 @@ Tests run on the embedded Postgres from `pixeltable-pgserver`.
 **Produces:** `POST /v1/incidents`, `GET /v1/incidents`, `GET /v1/incidents/{id}`, `GET /v1/incidents/{id}/events`,
 `POST /v1/incidents/{id}/cancel`, `POST /v1/incidents/{id}/investigations`, `/healthz`, `/readyz`.
 
-- [ ] Tests: SRE-01 AC1 to AC4 with an injected clock; concurrent duplicates; 409 on key reuse with another body; 422 on
+- [x] Tests: SRE-01 AC1 to AC4 with an injected clock; concurrent duplicates; 409 on key reuse with another body; 422 on
   unknown environment or service; 429 and 503 with `Retry-After`; malformed JSON is 400; tenant isolation on every route;
   queue order.
 
@@ -73,7 +73,7 @@ Tests run on the embedded Postgres from `pixeltable-pgserver`.
 **Produces:** `claim(conn, worker_id, lease_s) -> Job | None`, `heartbeat(conn, job, lease_s) -> bool`,
 `hold(conn, job)` (raises `LeaseLost` / `Cancelled`, locks the job row for the transaction), `retry_later`, `give_up`.
 
-- [ ] Tests: two workers never claim one job; severity then age; an expired lease is taken over and the old holder's
+- [x] Tests: two workers never claim one job; severity then age; an expired lease is taken over and the old holder's
   writes raise `LeaseLost`; attempts are capped.
 
 ### Task 5: Investigation graph and worker
@@ -84,7 +84,7 @@ replay exists); Test `tests/worker/test_worker.py`, `tests/worker/test_kill.py`,
 
 **Produces:** `build_graph(deps, checkpointer)`, `Worker(settings).run()`, `Report` (§7.4), one report per job.
 
-- [ ] Tests: queued alert becomes a report with stored evidence; tool failures land in `failed_sources`; the wall budget
+- [x] Tests: queued alert becomes a report with stored evidence; tool failures land in `failed_sources`; the wall budget
   yields a partial report; `SIGKILL` of a real worker process at four points (after a tool result commits, before the
   report, after the report commits, during a tool call) followed by a restart gives one report and no duplicate
   observations.

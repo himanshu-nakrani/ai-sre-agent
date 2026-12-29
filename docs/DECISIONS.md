@@ -113,17 +113,60 @@ A log line reporting a failed RPC says a dependency failed. It never corroborate
 A change scores zero. It becomes part of the leading explanation only when an observation links it: the changed service
 deviates after the change, or errors carry only the new version (SRE-02 AC4).
 
-## 5. Abstention (SRE-03)
+## 5. What a report may claim (SRE-02, SRE-03)
 
-Decided in code, not by the model:
-1. no service has a sustained deviation or failing path, or
-2. a failed source could change the leader: the runner-up's best case with that source beats the leader's worst case, or
-3. citations are still invalid after one regeneration (§5.3 step 6).
+`agent/assess.py` decides all of this in code. A model may word the result. It cannot change it.
 
-A truncated window adds a warning. It does not force abstention by itself, or every RE2-OB case would abstain.
+### 5.1 When nobody is named
 
-`state` is `partial` when the *investigation* was cut short (timeout, model failure). Truncated *data* is reported
-through `warnings` with sample sizes.
+| Reason | When |
+|---|---|
+| `nothing_deviates` | no service has a sustained deviation or a failing path |
+| `cause_or_victim` | traces are missing, and the leader shows only latency or errors, which it may be passing on |
+| `missing_source` | a source is missing, and the leader is ahead by less than that source's vote (0.1) |
+| `too_close` | the first two are less than half a vote (0.05) apart, whatever the sources |
+| citations | still invalid after one regeneration (§5.3 step 6) |
+
+One vote is what a score gains when one more source agrees: the corroboration weight, 0.3, over three sources.
+Without traces, a runner-up that shows only latency or errors does not count as a rival.
+
+A source is missing when none of its calls succeeded, or when what came back supports no comparison at all
+(`no_data`). A truncated window is not a missing source. It adds a warning with sample sizes, or every RE2-OB case
+would abstain.
+
+Checked on the 30 dev cases by removing sources. No wrong service was named:
+
+| Removed | Named correctly | Named wrongly | Abstained |
+|---|---|---|---|
+| none | 30 | 0 | 0 |
+| metrics | 27 | 0 | 3 |
+| traces | 24 | 0 | 6 |
+| logs | 30 | 0 | 0 |
+| metrics and logs | 27 | 0 | 3 |
+| traces and logs | 24 | 0 | 6 |
+| metrics and traces | 0 | 0 | 30 |
+
+The rule was written with these cases in view, so the table shows that it does what it says. It is not evidence for the
+locked gate.
+
+### 5.2 Confidence band
+`low` when a source is missing, fewer than two sources agree, or the lead is under one vote. `high` when the lead is
+two votes or more. `medium` in between.
+
+### 5.3 Fault interval and first abnormal time
+The first abnormal time is the earliest sustained deviation at the alerting service or anything it reaches. The fault
+starts then or when the suspected service first deviated, whichever is earlier: a cause starts no later than its first
+effect. It has no end while it is still going on.
+
+### 5.4 When a change is part of the explanation
+Being recent is not enough. A change is linked when it is on the suspected service, inside the comparison window, and
+happened before the fault's first bucket was over. For a connectivity fault the caller's changes count too, since
+either end can hold a wrong address. Errors that carry only the newest version are a link by themselves. Every other
+change is listed as an alternative with nothing but its timing against it.
+
+### 5.5 `partial` and `warnings`
+`state` is `partial` when the *investigation* was cut short: out of time, model failure, repeated crashes. Gaps in the
+*data* are `warnings`.
 
 ## 6. Missing spans are never proof (§3.2)
 
@@ -152,3 +195,43 @@ exist, so v1 builds them:
 Patterns that did carry over: `FOR UPDATE SKIP LOCKED` with status-guarded updates, idempotency receipts with a request
 hash, one error envelope with a correlation id, a sequenced event log, a bounded MCP client, and tenant predicates
 inside the vector query.
+
+## 9. Intake, queue and worker (SRE-01, SRE-07)
+
+### 9.1 Correlation goes by when the server received an alert
+The window is `[first receipt, first receipt + 300 s)`. The onset in the alert is the sender's claim, and repeats of one
+alert often carry the same onset. Lookups go by time, so the edge of a `correlation_bucket` never splits a window. The
+bucket stays as the unique key that stops two simultaneous alerts from opening two incidents.
+
+### 9.2 Tables beyond §6
+`tenants`, `api_keys` (hash only), `rate_windows`, `idempotency_keys`, `environments` and `services`. The spec's tables
+have extra columns for the lease, for the investigation a row belongs to, and for what the ranking needs from an
+observation. There is no `approvals` table, because v1 has nothing to approve. `events`, `tool_calls`, `observations`,
+`reports` and `hypotheses` refuse updates and deletes with a trigger. Idempotency keys are not pruned in v1.
+
+### 9.3 One lease, one writer
+Claiming a job raises its fence number. Every write of a worker first locks the job row and compares the fence, so a
+worker that slept through its lease can change nothing. Locks are always taken in the order job, incident.
+
+### 9.4 Attempts and time
+- An attempt may take 75 s (`SRE_WALL_BUDGET_SECONDS`), plus 15 s to write the report. Out of time means a `partial`
+  report from what is stored.
+- After a crash or an error the job comes back with a growing delay, five times. The sixth attempt calls no tools and
+  only writes up what is stored. If that fails too, the incident is `failed`.
+- `wall_time_ms` runs from the start of the first attempt, so it includes the time between a crash and the next try.
+- A cancelled job stops at its next write or heartbeat, which can take a third of the lease (10 s).
+
+### 9.5 Evidence is stored once
+- A tool call and its observations commit together, one call per step, at most eight steps.
+- An observation's `source_event_id` starts with the investigation and the round. Investigating again never touches
+  earlier evidence, and evidence ids are never reused.
+- Within a round the first answer to a question stands. A later round is stored when it says something else, and the
+  report then uses the later answer. Both stay readable.
+
+### 9.6 Checkpoints hold the plan and nothing else
+The evidence lives in its own tables, so there is one copy of it. LangGraph's checkpoint says which steps were planned,
+and the tables say which are done. Checkpoints are deleted once the report is saved.
+
+### 9.7 Where it runs (§15, question 2)
+The API holds no state and fits Lambda. The worker does not: it polls, renews leases and may work for 90 s, so it runs as
+a long-lived process on a small VM or container next to managed Postgres.
