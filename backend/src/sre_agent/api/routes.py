@@ -14,6 +14,7 @@ from fastapi.routing import APIRoute
 from sre_agent.api.auth import Principal, allow, authenticate
 from sre_agent.api.errors import ApiError, ErrorBody, correlation_id
 from sre_agent.api.idempotency import once
+from sre_agent.api.samples import sample_of
 from sre_agent.api.schemas import (
     AlertAccepted,
     AlertIn,
@@ -194,7 +195,10 @@ async def observation(
         found = await read.read_observation(conn, me.tenant_id, incident_id, evidence_id)
     if found is None:
         raise ApiError(404, "not_found", "There is no such observation.")
-    return ObservationDetail.model_validate(found)
+    app, stored_at = request.app.state, found["created_at"]
+    days = app.settings.sample_days
+    sample = await sample_of(app.samples, found["payload_ref"], stored_at, app.clock(), days=days)
+    return ObservationDetail.model_validate({**found, "sample": sample})
 
 
 @router.get("/incidents/{incident_id}/events", tags=["incidents"])

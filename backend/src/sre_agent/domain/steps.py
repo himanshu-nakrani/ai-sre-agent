@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from sre_agent.domain.observation import Observation, Source
 
@@ -43,6 +43,7 @@ class Outcome(BaseModel):
     error_code: str | None = None
     message: str | None = None
     retryable: bool = False
+    sample: str | None = Field(default=None, repr=False)  # JSON that is too large for the database
 
     @property
     def source(self) -> Source:

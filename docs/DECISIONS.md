@@ -235,3 +235,36 @@ and the tables say which are done. Checkpoints are deleted once the report is sa
 ### 9.7 Where it runs (§15, question 2)
 The API holds no state and fits Lambda. The worker does not: it polls, renews leases and may work for 90 s, so it runs as
 a long-lived process on a small VM or container next to managed Postgres.
+
+## 10. Tools, redaction and samples (SRE-04, §10)
+
+### 10.1 The worker reaches its tools over MCP, in its own process
+Each investigation gets a server that is bound to its environment's telemetry and inventory before anything is asked.
+`sre-agent mcp` serves the same four tools to other MCP clients over stdio. The worker refuses a tool outside the list
+before anything is sent, and the server refuses it again. An error arrives as JSON text with `code`, `message` and
+`retryable`, because the output schema describes answers and not errors.
+
+### 10.2 What is taken out of telemetry (§15, question 6)
+Redaction runs once, as data arrives from an adapter. Search, clipping, summaries, samples and prompts all come later, so
+none of them has seen the original. An observation that shows a placeholder is marked `redacted`.
+
+| Removed | How it is recognised |
+|---|---|
+| tokens and passwords | a telling name before the value, `Bearer`, JWTs, private keys, logins in URLs, common vendor prefixes |
+| emails | the address pattern, also with an encoded `@` |
+| payment fields | card number, CVV, expiry, holder and account number by name; any number with a card's grouping and a valid check digit |
+
+- "Invalid token" and "visa ending 0454" stay. The first is the key evidence of the worked pair, the second names no card.
+- Ids, addresses and timestamps stay, because the investigation needs them.
+- Names, street addresses and phone numbers are not recognised. An environment that logs them needs its own rule.
+- Anyone who can cause a log line chooses the text these rules run on, so none of them can take quadratic time.
+
+### 10.3 Trace samples expire, what was concluded from them does not
+- The redacted answer of `trace_sample` is kept in S3, or in a folder when everything runs on one machine
+  (`SRE_SAMPLES`). It is stored before the observations that point at it. If that fails, only the link is missing.
+- Samples are kept for 7 days (`SRE_SAMPLE_DAYS`). After that the API says `expired`. In S3 a lifecycle rule deletes them,
+  and it should name the same number of days. The worker cleans a folder itself.
+- A link opens one sample for five minutes and needs no credential. It is only given to readers of that tenant's
+  observation. S3 signs its own links. A folder's links are signed with a key that is created in the folder.
+- MinIO is not part of the setup, because its community edition is no longer maintained. Any S3-compatible service works
+  through `AWS_ENDPOINT_URL_S3`.

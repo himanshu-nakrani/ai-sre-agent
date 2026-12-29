@@ -111,12 +111,23 @@ class ObservationOut(BaseModel):
     redacted: bool
 
 
+class SampleOut(BaseModel):
+    """The traces an observation was computed from. They expire; the observation does not."""
+
+    state: Literal["available", "expired", "unavailable"]
+    url: str | None = Field(
+        default=None, description="Absolute, or relative to this API. Needs no credential."
+    )
+    url_expires_at: datetime | None = None
+
+
 class ObservationDetail(ObservationOut):
     window_start: datetime
     window_end: datetime
     first_at: datetime | None
     last_at: datetime | None
     data: dict[str, Any]
+    sample: SampleOut | None
 
 
 class ToolCallOut(BaseModel):

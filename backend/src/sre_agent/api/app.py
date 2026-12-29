@@ -11,7 +11,9 @@ from fastapi import FastAPI, Request
 from sre_agent import __version__
 from sre_agent.api.errors import RETRY_SOON, ApiError, install
 from sre_agent.api.routes import Clock, connect, router
+from sre_agent.api.samples import signed_links
 from sre_agent.db.pool import fetch_one, open_pool
+from sre_agent.samples import FolderSamples, open_samples
 from sre_agent.settings import Settings
 
 
@@ -29,8 +31,11 @@ def create_app(settings: Settings, *, clock: Clock = _utc_now) -> FastAPI:
     app = FastAPI(title="AI SRE Agent", version=__version__, lifespan=lifespan)
     app.state.settings = settings
     app.state.clock = clock
+    app.state.samples = samples = open_samples(settings.samples)
     install(app)
     app.include_router(router)
+    if isinstance(samples, FolderSamples):
+        app.include_router(signed_links(samples))
 
     @app.get("/healthz", tags=["health"])
     async def healthz() -> dict[str, str]:

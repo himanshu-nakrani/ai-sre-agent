@@ -14,7 +14,7 @@ from sre_agent.domain.steps import SOURCE_OF, Outcome, Step
 from sre_agent.domain.windows import WindowSpec
 from sre_agent.evidence.observe import observe
 from sre_agent.tools.redact import is_redacted
-from sre_agent.tools.results import ToolResult
+from sre_agent.tools.results import ToolResult, TraceSample
 from sre_agent.tools.service import ToolError
 
 log = logging.getLogger(__name__)
@@ -83,6 +83,7 @@ async def run_step(
             for o in observations
         ],
         data_until=result.data_until,
+        sample=result.model_dump_json() if isinstance(result, TraceSample) else None,
     )
 
 

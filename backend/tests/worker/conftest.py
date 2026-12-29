@@ -135,5 +135,6 @@ async def shop(dsn: str, pool: Pool, tmp_path: Path) -> Shop:
         await add_environment(
             conn, tenant, "shop", adapter="replay", config={"folder": str(folder)}, inventory=case.inventory
         )
-    settings = Settings(database_url=dsn, poll_seconds=0.05, lease_seconds=5)
+    samples = (tmp_path / "samples").as_uri()
+    settings = Settings(database_url=dsn, poll_seconds=0.05, lease_seconds=5, samples=samples)
     return Shop(dsn, pool, tenant, settings)

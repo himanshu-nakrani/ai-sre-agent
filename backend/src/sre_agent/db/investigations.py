@@ -6,6 +6,8 @@ the job and the audit trail always change together.
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -18,6 +20,11 @@ from sre_agent.db.tenants import Environment, load_environment
 from sre_agent.domain.alert import Alert
 from sre_agent.domain.report import Report
 from sre_agent.domain.steps import Evidence, Outcome, Step
+from sre_agent.samples import SampleStore
+
+log = logging.getLogger(__name__)
+
+SAMPLE_TIMEOUT_S = 10.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,6 +78,7 @@ class StoredLedger:
     pool: Pool
     job: Job
     worker: str
+    samples: SampleStore | None = None
 
     async def plan(self, steps: Sequence[Step], round: int) -> None:
         async with self.pool.connection() as conn, conn.transaction():
@@ -82,6 +90,7 @@ class StoredLedger:
             return await stored_steps(conn, self.job)
 
     async def save(self, step: int, round: int, outcome: Outcome) -> None:
+        outcome = await self._keep_sample(step, outcome)
         async with self.pool.connection() as conn, conn.transaction():
             await jobs.hold(conn, self.job)
             new = await save_step(conn, self.job, step, round, outcome)
@@ -95,6 +104,22 @@ class StoredLedger:
                     error_code=outcome.error_code,
                     observations=new,
                 )
+
+    async def _keep_sample(self, step: int, outcome: Outcome) -> Outcome:
+        """Before the observations are stored, so that none of them points at something that is not there."""
+        if self.samples is None or outcome.sample is None:
+            return outcome
+        job = self.job
+        # The fence makes the key this attempt's own, so a worker that lost its lease overwrites nothing.
+        key = f"{job.tenant_id}/{job.incident_id}/{job.id}/{step}-{job.fence}.json"
+        try:
+            async with asyncio.timeout(SAMPLE_TIMEOUT_S):
+                await self.samples.put(key, outcome.sample.encode())
+        except Exception:
+            log.warning("could not keep a sample of %s", job.incident_id, exc_info=True)
+            return outcome
+        pointing = [o.model_copy(update={"payload_ref": key}) for o in outcome.observations]
+        return outcome.model_copy(update={"observations": pointing})
 
     async def evidence(self) -> Evidence:
         async with self.pool.connection() as conn:

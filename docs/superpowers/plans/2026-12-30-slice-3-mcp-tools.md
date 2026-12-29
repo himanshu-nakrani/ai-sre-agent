@@ -64,13 +64,13 @@ Test `tests/tools/test_mcp.py`, `tests/test_cli.py`
 
 ### Task 3: Trace samples with signed links
 
-**Files:** Create `src/sre_agent/samples.py`; Modify `settings.py`, `db/evidence.py`, `db/investigations.py`,
+**Files:** Create `src/sre_agent/samples.py`, `api/samples.py`; Modify `settings.py`, `db/evidence.py`, `db/investigations.py`,
 `api/routes.py`, `api/schemas.py`; Test `tests/test_samples.py`, `tests/api/test_samples.py`
 
 **Produces:** `SampleStore` protocol (`put(key, body)`, `link(key) -> Link | None`), `FolderSamples`, `S3Samples`,
 `open_samples(settings) -> SampleStore | None`; `sample` on the observation detail: a link, `expired`, or null.
 
-- [ ] Tests: both stores behind one contract (S3 with `moto`); a link works once signed and fails when altered, expired or
+- [x] Tests: both stores behind one contract (S3 with `moto`); a link works once signed and fails when altered, expired or
   moved to another tenant's key; keys cannot leave the folder; a retried step overwrites its own sample; a store that
   fails costs only the link; an expired sample leaves the observation readable.
 

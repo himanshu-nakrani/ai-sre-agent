@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from urllib.parse import urlsplit
+
 import psycopg
 from psycopg.conninfo import conninfo_to_dict
 from pydantic import Field, field_validator
@@ -28,6 +30,10 @@ class Settings(BaseSettings):
     wall_budget_seconds: float = Field(default=75.0, gt=0, le=600)
     tool_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
 
+    # Trace samples
+    samples: str | None = Field(default=None, description="Where to keep them. Without it, none are kept.")
+    sample_days: int = Field(default=7, ge=1, le=365, description="A lifecycle rule in S3 should agree.")
+
     @field_validator("database_url")
     @classmethod
     def _is_a_connection_string(cls, url: str) -> str:
@@ -36,3 +42,14 @@ class Settings(BaseSettings):
         except psycopg.ProgrammingError:  # its message quotes the part it could not read
             raise ValueError("this is not a Postgres connection string") from None
         return url
+
+    @field_validator("samples")
+    @classmethod
+    def _is_a_place(cls, place: str | None) -> str | None:
+        if place is not None:
+            url = urlsplit(place)
+            folder = url.scheme == "file" and not url.netloc and url.path.strip("/")
+            bucket = url.scheme == "s3" and url.netloc
+            if url.query or url.fragment or not (folder or bucket):
+                raise ValueError("expected file:///folder or s3://bucket/prefix")
+        return place

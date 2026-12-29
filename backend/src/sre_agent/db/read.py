@@ -134,7 +134,8 @@ async def read_observation(
     return await fetch_one(
         conn,
         "SELECT evidence_id, source, service, peer, signal, verdict, summary, observed_at, window_start, "
-        "window_end, first_at, last_at, sample_size, partial, redacted, payload_ref, data FROM observations "
+        "window_end, first_at, last_at, sample_size, partial, redacted, payload_ref, data, created_at "
+        "FROM observations "
         "WHERE tenant_id = %s AND incident_id = %s AND evidence_id = %s",
         (tenant_id, incident_id, evidence_id),
     )

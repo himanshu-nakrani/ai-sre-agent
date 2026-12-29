@@ -16,6 +16,7 @@ import time
 from collections.abc import AsyncIterator, Callable, Coroutine, Mapping
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import psycopg
@@ -38,6 +39,7 @@ from sre_agent.db.investigations import (
 from sre_agent.db.jobs import Cancelled, Job, LeaseLost
 from sre_agent.db.pool import CHECKPOINT_SCHEMA, Pool, open_pool
 from sre_agent.db.tenants import Environment
+from sre_agent.samples import SampleStore, open_samples
 from sre_agent.settings import Settings
 from sre_agent.telemetry.adapters import open_backend
 from sre_agent.tools.client import connect
@@ -89,12 +91,13 @@ class Worker:
     async def run(self) -> None:
         """Work until ``stop`` is called."""
         dsn, most = self._settings.database_url, self._settings.concurrency
+        samples = open_samples(self._settings.samples)
         async with (
             open_pool(dsn, max_size=self._settings.db_connections) as pool,
             open_pool(dsn, max_size=most, schema=CHECKPOINT_SCHEMA) as checkpoints,
         ):
             graph = build_graph(AsyncPostgresSaver(checkpoints))
-            desk = _Desk(self.name, self._settings, self._open_tools, pool, graph)
+            desk = _Desk(self.name, self._settings, self._open_tools, pool, graph, samples)
             log.info("%s is ready for %d investigations at a time", self.name, most)
             await _until(self._stopping.wait(), self._take_jobs(desk, most))
             log.info("%s has stopped", self.name)
@@ -129,12 +132,14 @@ class _Desk:
         open_tools: OpenTools,
         pool: Pool,
         graph: Graph,
+        samples: SampleStore | None,
     ) -> None:
         self._name = name
         self._settings = settings
         self._open_tools = open_tools
         self._pool = pool
         self._graph = graph
+        self._samples = samples
 
     async def next_job(self) -> Job | None:
         try:
@@ -174,7 +179,7 @@ class _Desk:
             alert=brief.alert,
             inventory=brief.environment.inventory,
             tools=_NoTools(),
-            ledger=StoredLedger(self._pool, job, self._name),
+            ledger=StoredLedger(self._pool, job, self._name, self._samples),
             started=job.started_at.timestamp(),
             deadline=time.monotonic() + budget,
             tool_timeout_s=self._settings.tool_timeout_seconds,
@@ -224,6 +229,13 @@ class _Desk:
             await forget(self._pool, job)
         except psycopg.Error:
             log.warning("could not delete old checkpoints; the next worker to start will", exc_info=True)
+        if self._samples is None:
+            return
+        too_old = datetime.now(UTC) - timedelta(days=self._settings.sample_days)
+        try:
+            await self._samples.clean(before=too_old)
+        except Exception:
+            log.warning("could not delete old samples; will try again", exc_info=True)
 
     @asynccontextmanager
     async def _tools(self, environment: Environment) -> AsyncIterator[ToolClient]:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import signal
 import sys
 from pathlib import Path
@@ -11,6 +12,7 @@ from uuid import UUID
 
 import pytest
 
+from sre_agent.samples import FolderSamples, open_samples
 from tests.worker.conftest import Shop
 from tests.worker.crashing_worker import LEASE_S, POINTS
 
@@ -20,7 +22,9 @@ CALLS = ["metric_window", "trace_sample", "search_logs", "list_changes"]
 
 async def crash(shop: Shop, point: str) -> None:
     process = await asyncio.create_subprocess_exec(
-        sys.executable, "-m", "tests.worker.crashing_worker", shop.dsn, point, cwd=BACKEND
+        *(sys.executable, "-m", "tests.worker.crashing_worker", shop.dsn, point),
+        cwd=BACKEND,
+        env=os.environ | {"SRE_SAMPLES": str(shop.settings.samples)},
     )
     assert await asyncio.wait_for(process.wait(), 60) == -signal.SIGKILL
 
@@ -60,6 +64,13 @@ async def test_a_killed_investigation_ends_as_if_nothing_had_happened(shop: Shop
     kinds = await shop.events(incident)
     assert kinds.count("report.saved") == kinds.count("investigation.succeeded") == 1
     assert kinds.count("evidence.saved") == 4
+
+    samples = open_samples(shop.settings.samples)
+    [kept] = await shop.all(
+        "SELECT DISTINCT payload_ref FROM observations WHERE incident_id = %s AND source = 'trace'", incident
+    )
+    assert isinstance(samples, FolderSamples)
+    assert await samples.read(kept["payload_ref"]), "the sample was stored before anything pointed at it"
 
 
 @pytest.mark.slow
