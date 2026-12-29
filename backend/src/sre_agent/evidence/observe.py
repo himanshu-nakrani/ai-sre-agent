@@ -29,7 +29,9 @@ MAX_EXAMPLE = 160
 
 
 def observe(result: ToolResult, spec: WindowSpec) -> list[Observation]:
-    """Turn one tool result into claims. The result must be on the same bucket grid as the comparison."""
+    """Turn one tool result into claims. A result with buckets must be on the comparison's own grid."""
+    if isinstance(result, ChangeList):
+        return _changes(result, spec)  # changes are points in time, so any look-back will do
     if (result.start, result.end, result.step) != (spec.start, spec.end, spec.step):
         raise ValueError("the result covers a different window than the comparison")
     match result:
@@ -39,8 +41,6 @@ def observe(result: ToolResult, spec: WindowSpec) -> list[Observation]:
             return _traces(result, spec)
         case LogSearch():
             return _logs(result, spec)
-        case ChangeList():
-            return _changes(result, spec)
         case _:
             raise TypeError(f"no observations are defined for {type(result).__name__}")
 
@@ -180,7 +180,7 @@ def _addresses(path: CallPath, spec: WindowSpec) -> list[Observation]:
     is_new = earlier >= MIN_BASELINE_BUCKETS and last >= spec.onset
     dialled = ", ".join(u.address for u in uses)
     history = (
-        f"first seen at {_clock(first)}"
+        f"first seen at {clock(first)}"
         if is_new
         else "but it was already in use before the incident, so the registered list may be out of date"
     )
@@ -249,7 +249,7 @@ def _service(service: ServiceSpans, spec: WindowSpec) -> list[Observation]:
         )
     if len(service.versions) > 1:
         seen = "; ".join(
-            f"{v.version} from {_clock(v.first)}: {v.errors} of {v.requests} requests failed"
+            f"{v.version} from {clock(v.first)}: {v.errors} of {v.requests} requests failed"
             for v in service.versions
         )
         out.append(
@@ -394,53 +394,36 @@ def _log_service(
 
 
 def _changes(result: ChangeList, spec: WindowSpec) -> list[Observation]:
-    if result.coverage == "not_recorded":
-        return [
-            _claim(
-                "change",
-                "changes",
-                None,
-                "context",
-                "Deploys and config changes are not recorded for this environment, so a change cannot be "
-                "ruled out.",
-                spec,
-                partial=True,
-                data={"coverage": result.coverage},
-            )
-        ]
+    window = {"window_start": result.start, "window_end": result.end}
     if not result.changes:
-        return [
-            _claim(
-                "change",
-                "changes",
-                None,
-                "context",
-                "No deploys or config changes were recorded in this window.",
-                spec,
-                data={"coverage": result.coverage},
-            )
-        ]
+        recorded = result.coverage == "recorded"
+        looked = f"in the {_duration(result.end - result.start)} up to {clock(result.end)}"
+        text = (
+            f"No deploys or config changes were recorded {looked}."
+            if recorded
+            else "Deploys and config changes are not recorded for this environment, so none can be ruled out."
+        )
+        data = {"coverage": result.coverage}
+        claim = _claim("change", "changes", None, "context", text, spec, partial=not recorded, data=data)
+        identity = f"changes:{result.start}-{result.end}"
+        return [claim.model_copy(update={**window, "source_event_id": identity})]
     out = []
     for change in result.changes:
-        minutes = round((spec.onset - change.at) / 60)
-        when = (
-            "at the time of" if minutes == 0 else f"{abs(minutes)} min {'before' if minutes > 0 else 'after'}"
+        claim = _claim(
+            "change",
+            change.kind,
+            change.service,
+            "context",
+            f"{change.service} {change.kind}: {change.summary}, {_relative(change.at, spec.onset)} the alert. "
+            "Timing alone is not evidence that it is the cause.",
+            spec,
+            first=change.at,
+            sample_size=1,
+            data={"change_id": change.change_id, "version": change.version, "at": change.at},
         )
-        out.append(
-            _claim(
-                "change",
-                change.kind,
-                change.service,
-                "context",
-                f"{change.service} {change.kind}: {change.summary}, {when} the alert. Timing alone is not "
-                "evidence that it is the cause.",
-                spec,
-                first=change.at,
-                sample_size=1,
-                data={"change_id": change.change_id, "version": change.version, "at": change.at},
-                detail=change.change_id,
-            )
-        )
+        # Its own id, not the window: a longer look-back finds the same change, not another one.
+        identity = f"{change.kind}:>{change.service}#{_digest(change.change_id)}"
+        out.append(claim.model_copy(update={**window, "source_event_id": identity}))
     return out
 
 
@@ -465,7 +448,7 @@ def _claim(
 ) -> Observation:
     identity = f"{signal}:{peer or ''}>{service or '*'}:{spec.start}-{spec.end}/{spec.step}"
     if detail is not None:
-        identity += f"#{sha256(detail.encode()).hexdigest()[:12]}"
+        identity += f"#{_digest(detail)}"
     return Observation(
         source=source,
         source_event_id=identity,
@@ -498,9 +481,9 @@ def _compared(
     before, during = _quantity(found.baseline, unit), _quantity(found.incident, unit)
     if found.verdict == "deviating":
         ratio = f" ({found.ratio:.1f}×)" if found.ratio is not None else ""
-        ended = f" until {_clock(found.last)}" if found.last is not None else ""
+        ended = f" until {clock(found.last)}" if found.last is not None else ""
         text = (
-            f"{subject} rose from {before} to {during}{ratio} at {_clock(found.first)}{ended}, "
+            f"{subject} rose from {before} to {during}{ratio} at {clock(found.first)}{ended}, "
             f"abnormal in {found.abnormal} of {found.incident_buckets} incident buckets"
         )
     elif found.verdict == "healthy":
@@ -606,8 +589,23 @@ def _label(signal: str, stat: str = "") -> str:
     return words.get(signal, signal)
 
 
-def _clock(ts: int | None) -> str:
+def clock(ts: int | None) -> str:
     return "an unknown time" if ts is None else datetime.fromtimestamp(ts, UTC).strftime("%H:%M:%SZ")
+
+
+def _duration(seconds: int) -> str:
+    minutes = round(seconds / 60)
+    return f"{minutes} min" if minutes < 100 else f"{seconds / 3600:.3g} h"
+
+
+def _relative(at: int, onset: int) -> str:
+    if abs(onset - at) < 30:
+        return "at the time of"
+    return f"{_duration(abs(onset - at))} {'before' if at < onset else 'after'}"
+
+
+def _digest(text: str) -> str:
+    return sha256(text.encode()).hexdigest()[:12]
 
 
 def _percent(value: float | None) -> str:

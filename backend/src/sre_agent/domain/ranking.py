@@ -98,7 +98,7 @@ def rank(
     paths = _by_path(current)
     failing = {path for path, seen in paths.items() if any(o.verdict == "deviating" for o in seen)}
     evidence = _by_service(current, paths, failing)
-    reach = _reachable(current)
+    reach = reachable(current)
     explained = {
         name: _explained_by(name, evidence, failing, reach)
         for name, seen in evidence.items()
@@ -195,7 +195,7 @@ def _by_service(
     return evidence
 
 
-def _reachable(observations: Sequence[Observation]) -> dict[str, set[str]]:
+def reachable(observations: Sequence[Observation]) -> dict[str, set[str]]:
     """Everything each service calls, directly or not, according to the traces."""
     calls: dict[str, set[str]] = {}
     for obs in observations:

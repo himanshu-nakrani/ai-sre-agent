@@ -6,13 +6,10 @@ import asyncio
 import logging
 import time
 from collections.abc import Mapping
-from types import MappingProxyType
 from typing import Any, Literal, Protocol
 
-from pydantic import BaseModel, ConfigDict
-
 from sre_agent.domain.inventory import Inventory
-from sre_agent.domain.observation import Observation, Source
+from sre_agent.domain.steps import SOURCE_OF, Outcome, Step
 from sre_agent.domain.windows import WindowSpec
 from sre_agent.evidence.observe import observe
 from sre_agent.tools.results import ToolResult
@@ -21,9 +18,6 @@ from sre_agent.tools.service import ToolError
 log = logging.getLogger(__name__)
 
 TOOL_TIMEOUT_S = 10.0
-SOURCE_OF: Mapping[str, Source] = MappingProxyType(
-    {"metric_window": "metric", "trace_sample": "trace", "search_logs": "log", "list_changes": "change"}
-)
 _REFUSALS = frozenset({"unknown_tool", "invalid_arguments", "service_not_in_inventory"})
 
 
@@ -31,31 +25,6 @@ class ToolClient(Protocol):
     """Whatever carries a call to the tools. Raises ``ToolError`` when there is no answer."""
 
     async def call(self, tool: str, args: Mapping[str, Any]) -> ToolResult: ...
-
-
-class Step(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    tool: str
-    args: dict[str, Any]
-    reason: str = "default evidence"
-
-
-class Outcome(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    step: Step
-    status: Literal["ok", "error", "timeout", "rejected"]
-    latency_ms: int
-    observations: list[Observation] = []
-    data_until: int | None = None
-    error_code: str | None = None
-    message: str | None = None
-    retryable: bool = False
-
-    @property
-    def source(self) -> Source:
-        return SOURCE_OF[self.step.tool]
 
 
 def default_steps(spec: WindowSpec, inventory: Inventory) -> list[Step]:

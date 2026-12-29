@@ -133,6 +133,23 @@ def test_changes_are_context_and_unrecorded_changes_say_so() -> None:
     assert "not recorded" in obs.summary
 
 
+def test_changes_can_be_looked_up_further_back_without_counting_one_twice() -> None:
+    at = {"service": "cart", "kind": "deploy"}
+    rows = changes(
+        {**at, "at": SPEC.onset - 300, "summary": "cart 1.4", "change_id": "c2"},
+        {**at, "at": SPEC.onset - 7200, "summary": "cart 1.3", "change_id": "c1"},
+    )
+    day = {**GRID, "start": SPEC.end - 86_400}
+    [recent] = observe(summarise_changes(ChangeData(rows), services=["cart"], **GRID), SPEC)
+    again, older = observe(summarise_changes(ChangeData(rows), services=["cart"], **day), SPEC)
+    assert again.source_event_id == recent.source_event_id != older.source_event_id
+    assert (older.first, older.window_start) == (SPEC.onset - 7200, SPEC.end - 86_400)
+    assert "2 h before" in older.summary
+
+    [none] = observe(summarise_changes(ChangeData(rows.clear()), services=["cart"], **day), SPEC)
+    assert "24 h" in none.summary, "how far back the search went is part of the claim"
+
+
 def test_an_address_that_was_always_unregistered_is_a_stale_list_not_a_fault() -> None:
     rows = [r for i in range(480) for r in checkout_trace(i, i * 5, connect=True)]
     result = summarise_spans(
