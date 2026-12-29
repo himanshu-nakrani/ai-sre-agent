@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from datetime import UTC, datetime
 from hashlib import sha256
 from typing import Any
 
 from sre_agent.domain.observation import Observation, ObservationVerdict, Source
 from sre_agent.domain.windows import MARGINS, MIN_BASELINE_BUCKETS, Comparison, WindowSpec, compare
+from sre_agent.evidence.words import clip, clock, duration, percent, quantity, relative, signal_name
 from sre_agent.telemetry.records import UNITS
 from sre_agent.tools.results import (
     CallPath,
@@ -25,7 +25,6 @@ from sre_agent.tools.results import (
 )
 
 MIN_CALLS = 10  # below this many calls in a bucket, a rate or a p95 says nothing
-MAX_EXAMPLE = 160
 
 
 def observe(result: ToolResult, spec: WindowSpec) -> list[Observation]:
@@ -52,7 +51,7 @@ def _metrics(result: MetricWindow, spec: WindowSpec) -> list[Observation]:
     enough = max(1, math.ceil(result.step / result.resolution_s / 2))
     out: list[Observation] = []
     for series in result.series:
-        label = _label(series.signal, series.stat)
+        label = signal_name(series.signal, series.stat)
         if series.signal == "request_rate":
             out.append(_request_rate(series.service, series.values, series.samples, spec))
             continue
@@ -69,7 +68,7 @@ def _metrics(result: MetricWindow, spec: WindowSpec) -> list[Observation]:
                 gap.signal,
                 gap.service,
                 "insufficient",
-                f"{gap.service} {_label(gap.signal)}: no data in this window. Missing does not mean zero.",
+                f"{gap.service} {signal_name(gap.signal)}: no data in this window. Missing is not zero.",
                 spec,
                 partial=True,
             )
@@ -88,7 +87,7 @@ def _request_rate(
         "request_rate",
         service,
         "context",
-        f"{service} traffic: {_quantity(before, unit)} before the alert, {_quantity(during, unit)} after.",
+        f"{service} traffic: {quantity(before, unit)} before the alert, {quantity(during, unit)} after.",
         spec,
         sample_size=sum(samples),
         partial=before is None or during is None,
@@ -155,7 +154,7 @@ def _path(path: CallPath, spec: WindowSpec) -> list[Observation]:
                 "returned_errors",
                 path.callee,
                 "context",
-                f"{path.callee} returned errors on {_percent(returned.incident)} of calls from "
+                f"{path.callee} returned errors on {percent(returned.incident)} of calls from "
                 f"{path.caller}. They began in {path.callee} or further down, not on this edge.",
                 spec,
                 peer=path.caller,
@@ -216,7 +215,7 @@ def _unmatched(path: CallPath, spec: WindowSpec) -> list[Observation]:
             path.callee,
             "context",
             f"{lost_after} of {calls_after} calls from {path.caller} have no {path.callee} server span "
-            f"({_percent(before)} had none in the baseline). Missing spans alone are inconclusive: the call "
+            f"({percent(before)} had none in the baseline). Missing spans alone are inconclusive: the call "
             "may not have arrived, or its span may have been lost.",
             spec,
             peer=path.caller,
@@ -284,8 +283,8 @@ def _route(route: RouteUse, spec: WindowSpec) -> Observation:
         "route",
         route.service,
         "context",
-        f"{route.route} at {route.service}: {_percent(errors.baseline)} → {_percent(errors.incident)} of "
-        f"requests failing, p95 {_quantity(slow.baseline, 'ms')} → {_quantity(slow.incident, 'ms')}.",
+        f"{route.route} at {route.service}: {percent(errors.baseline)} → {percent(errors.incident)} of "
+        f"requests failing, p95 {quantity(slow.baseline, 'ms')} → {quantity(slow.incident, 'ms')}.",
         spec,
         first=min(firsts, default=None),
         sample_size=sum(route.requests),
@@ -354,7 +353,7 @@ def _log_service(
         found = compare(values, covered, spec, MARGINS["error_logs"], min_samples=1)
         examples = [t for t in service.templates if t.kind == kind]
         obs = _compared("log", signal, name, f"{name} {what}", "lines per minute", found, spec)
-        example = f' Most common: "{_clip(examples[0].example)}" (×{examples[0].count}).' if examples else ""
+        example = f' Most common: "{clip(examples[0].example)}" (×{examples[0].count}).' if examples else ""
         out.append(
             obs.model_copy(
                 update={
@@ -373,14 +372,14 @@ def _log_service(
     if service.matches is not None and result.query:
         total = sum(service.matches)
         matched = [t for t in service.templates if t.kind == "match"]
-        example = f' For example: "{_clip(matched[0].example)}".' if matched else ""
+        example = f' For example: "{clip(matched[0].example)}".' if matched else ""
         out.append(
             _claim(
                 "log",
                 "log_matches",
                 name,
                 "context",
-                f'{total} of {lines} {name} lines match "{_clip(result.query)}".{example}',
+                f'{total} of {lines} {name} lines match "{clip(result.query)}".{example}',
                 spec,
                 sample_size=lines,
                 data={"query": result.query, "values": service.matches},
@@ -397,7 +396,7 @@ def _changes(result: ChangeList, spec: WindowSpec) -> list[Observation]:
     window = {"window_start": result.start, "window_end": result.end}
     if not result.changes:
         recorded = result.coverage == "recorded"
-        looked = f"in the {_duration(result.end - result.start)} up to {clock(result.end)}"
+        looked = f"in the {duration(result.end - result.start)} up to {clock(result.end)}"
         text = (
             f"No deploys or config changes were recorded {looked}."
             if recorded
@@ -414,12 +413,12 @@ def _changes(result: ChangeList, spec: WindowSpec) -> list[Observation]:
             change.kind,
             change.service,
             "context",
-            f"{change.service} {change.kind}: {change.summary}, {_relative(change.at, spec.onset)} the alert. "
-            "Timing alone is not evidence that it is the cause.",
+            f"{change.service} {change.kind}: {change.summary}, {relative(change.at, spec.onset)} the "
+            "alert. Timing alone is not evidence that it is the cause.",
             spec,
             first=change.at,
             sample_size=1,
-            data={"change_id": change.change_id, "version": change.version, "at": change.at},
+            data=change.model_dump(include={"change_id", "version", "at", "summary"}),
         )
         # Its own id, not the window: a longer look-back finds the same change, not another one.
         identity = f"{change.kind}:>{change.service}#{_digest(change.change_id)}"
@@ -478,7 +477,7 @@ def _compared(
     *,
     peer: str | None = None,
 ) -> Observation:
-    before, during = _quantity(found.baseline, unit), _quantity(found.incident, unit)
+    before, during = quantity(found.baseline, unit), quantity(found.incident, unit)
     if found.verdict == "deviating":
         ratio = f" ({found.ratio:.1f}×)" if found.ratio is not None else ""
         ended = f" until {clock(found.last)}" if found.last is not None else ""
@@ -523,7 +522,7 @@ def _error_rate(
     summary = obs.summary
     if found.verdict == "deviating" and (cause := _cause(failures, found.first)):
         extra["failure_kind"] = cause.kind
-        said = ": ".join(part for part in (cause.code, _clip(cause.message)) if part)
+        said = ": ".join(part for part in (cause.code, clip(cause.message)) if part)
         summary += f" Most common failure ({cause.kind}): {said or 'no message recorded'}."
     return obs.model_copy(
         update={"summary": summary, "data": _data(found, "fraction of calls", rates, **extra)}
@@ -576,58 +575,5 @@ def _mean(values: Sequence[float]) -> float | None:
     return sum(values) / len(values) if values else None
 
 
-def _label(signal: str, stat: str = "") -> str:
-    words = {
-        "error_rate": "error rate",
-        "latency": f"latency {stat}".strip(),
-        "cpu": "CPU",
-        "memory": "memory",
-        "disk_io": "disk I/O",
-        "sockets": "open sockets",
-        "request_rate": "traffic",
-    }
-    return words.get(signal, signal)
-
-
-def clock(ts: int | None) -> str:
-    return "an unknown time" if ts is None else datetime.fromtimestamp(ts, UTC).strftime("%H:%M:%SZ")
-
-
-def _duration(seconds: int) -> str:
-    minutes = round(seconds / 60)
-    return f"{minutes} min" if minutes < 100 else f"{seconds / 3600:.3g} h"
-
-
-def _relative(at: int, onset: int) -> str:
-    if abs(onset - at) < 30:
-        return "at the time of"
-    return f"{_duration(abs(onset - at))} {'before' if at < onset else 'after'}"
-
-
 def _digest(text: str) -> str:
     return sha256(text.encode()).hexdigest()[:12]
-
-
-def _percent(value: float | None) -> str:
-    return "unknown" if value is None else f"{value * 100:.3g}%"
-
-
-def _quantity(value: float | None, unit: str) -> str:
-    if value is None:
-        return "unknown"
-    if unit.startswith("fraction of"):
-        return _percent(value)
-    if unit.startswith("%"):
-        return f"{value:.3g}{unit}"
-    if unit.startswith("bytes"):
-        rate = unit.removeprefix("bytes")
-        for size, name in ((1e9, "GB"), (1e6, "MB"), (1e3, "kB")):
-            if value >= size:
-                return f"{value / size:.3g} {name}{rate}"
-        return f"{value:.3g} B{rate}"
-    return f"{value:.3g} {unit}" if value < 1000 else f"{value:,.0f} {unit}"
-
-
-def _clip(text: str | None) -> str:
-    text = " ".join((text or "").split())
-    return text if len(text) <= MAX_EXAMPLE else text[: MAX_EXAMPLE - 1] + "…"

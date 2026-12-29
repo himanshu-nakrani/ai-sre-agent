@@ -6,45 +6,8 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from sre_agent.domain.observation import Observation
 from sre_agent.domain.ranking import WEIGHTS, Candidate, rank
-from sre_agent.domain.windows import WindowSpec
-
-SPEC = WindowSpec(onset=1_700_000_040)
-
-
-def obs(
-    source: str, signal: str, service: str, verdict: str, *, peer: str | None = None, at: int = 0, **data
-):  # type: ignore[no-untyped-def]
-    return Observation(
-        source=source,  # type: ignore[arg-type]
-        source_event_id=f"{source}:{signal}:{peer}>{service}",
-        service=service,
-        peer=peer,
-        signal=signal,
-        verdict=verdict,  # type: ignore[arg-type]
-        window_start=SPEC.start,
-        window_end=SPEC.end,
-        first=SPEC.onset + at * 60 if verdict == "deviating" else None,
-        last=None,
-        summary=f"{signal} of {service} is {verdict}",
-        sample_size=100,
-        partial=False,
-        data=data,
-    )
-
-
-def metric(service: str, bad: tuple[str, ...] = (), at: int = 0) -> list[Observation]:
-    signals = ("latency", "cpu", "memory", "sockets")
-    return [
-        obs("metric", s, service, "deviating" if s in bad else "healthy", at=at, ratio=3.0) for s in signals
-    ]
-
-
-def edge(caller: str, callee: str, bad: bool = False, signal: str = "call_latency") -> Observation:
-    return obs(
-        "trace", signal, callee, "deviating" if bad else "healthy", peer=caller, failure_kind="application"
-    )
+from tests.claims import SPEC, edge, metric, obs
 
 
 def top(candidates: list[Candidate]) -> str:

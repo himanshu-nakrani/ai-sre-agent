@@ -1,0 +1,263 @@
+"""What the evidence supports (SPEC §8.2, SRE-03): who is named, or why nobody is, and what to check next.
+
+All of it is decided here, in code. A model may put the result into words. It cannot change it.
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+from collections.abc import Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from sre_agent.domain.alert import Alert
+from sre_agent.domain.inventory import Inventory
+from sre_agent.domain.observation import SYMPTOM, Observation, Source
+from sre_agent.domain.ranking import SCORING_SOURCES, WEIGHTS, Candidate, rank, reachable
+from sre_agent.domain.report import Band, NextCheck
+from sre_agent.domain.steps import SOURCE_OF, TOOL_OF, Evidence
+from sre_agent.domain.windows import MARGINS, WindowSpec
+from sre_agent.evidence.words import clock, duration
+
+Doubt = Literal["nothing_deviates", "cause_or_victim", "missing_source", "too_close"]
+
+ONE_VOTE = WEIGHTS.corroboration / len(SCORING_SOURCES)  # what a score gains when one more source agrees
+DAY = 24 * 3600
+
+
+@dataclass(frozen=True, slots=True)
+class Assessment:
+    ranked: tuple[Candidate, ...]
+    doubt: Doubt | None  # why no service is named
+    band: Band
+    interval: tuple[int | None, int | None]  # of the top candidate's fault; no end while it is going on
+    first_abnormal: int | None  # on the path the alert is about
+    linked: tuple[Observation, ...]  # changes and version splits that an observation ties to the leader
+    unlinked: tuple[Observation, ...]  # changes with nothing but their timing against them
+    silent: Mapping[str, str]  # tools that gave no usable evidence, and why
+    next_check: NextCheck
+    warnings: tuple[str, ...]
+    data_as_of: int | None
+
+    @property
+    def leader(self) -> Candidate | None:
+        return self.ranked[0] if self.doubt is None else None
+
+
+def assess(alert: Alert, inventory: Inventory, evidence: Evidence, *, now: int) -> Assessment:
+    spec, seen = alert.window, evidence.observations
+    silent = _silent_tools(evidence)
+    unheard = frozenset(SOURCE_OF[tool] for tool in silent) & SCORING_SOURCES
+    ranked = tuple(rank(seen, spec, failed_sources=unheard))
+    doubt = _doubt(ranked, unheard)
+    first_abnormal = _first_abnormal(seen, alert.service)
+    changes = [o for o in seen if o.source == "change" and o.service is not None]
+    linked = _linked(ranked[0], seen, spec) if doubt is None else ()
+    return Assessment(
+        ranked=ranked,
+        doubt=doubt,
+        band=_band(ranked, doubt, unheard),
+        interval=_interval(ranked[0], first_abnormal) if ranked else (None, None),
+        first_abnormal=first_abnormal,
+        linked=linked,
+        unlinked=tuple(o for o in changes if o not in linked),
+        silent=silent,
+        next_check=_next_check(ranked, doubt, linked, silent, seen, spec, inventory),
+        warnings=_warnings(evidence, spec, now),
+        data_as_of=min((c.data_until for c in evidence.calls if c.data_until is not None), default=None),
+    )
+
+
+# --- which sources were heard ------------------------------------------------
+
+
+def _silent_tools(evidence: Evidence) -> dict[str, str]:
+    """Tools that never answered, or answered with nothing a conclusion can rest on."""
+    heard = {o.source for o in evidence.observations if o.verdict in ("deviating", "healthy")}
+    silent: dict[str, str] = {}
+    for tool, source in SOURCE_OF.items():
+        calls = [c for c in evidence.calls if c.tool == tool]
+        if not any(c.status == "ok" for c in calls):
+            silent[tool] = (calls[-1].error_code or calls[-1].status) if calls else "not_asked"
+        elif source in SCORING_SOURCES and source not in heard:
+            silent[tool] = "no_data"
+    return silent
+
+
+# --- naming a service, or not (SRE-03) ---------------------------------------
+
+
+def _doubt(ranked: Sequence[Candidate], unheard: Collection[Source]) -> Doubt | None:
+    if not ranked:
+        return "nothing_deviates"
+    leader = ranked[0]
+    if "trace" in unheard and not _in_its_own_right(leader):
+        return "cause_or_victim"
+    if len(ranked) == 1:
+        return None
+    rival = ranked[1]
+    if "trace" in unheard and not _in_its_own_right(rival):
+        return None  # the rival's symptoms may be inherited, the leader's are not
+    gap = leader.score - rival.score
+    if gap < ONE_VOTE / 2:
+        return "too_close"
+    return "missing_source" if unheard and gap < ONE_VOTE else None
+
+
+def _in_its_own_right(candidate: Candidate) -> bool:
+    """Latency and errors can come from something it calls. Its own memory, spans and log lines cannot."""
+    return any(o.signal not in SYMPTOM for o in candidate.supporting)
+
+
+def _band(ranked: Sequence[Candidate], doubt: Doubt | None, unheard: Collection[Source]) -> Band:
+    if doubt is not None or unheard or len(ranked[0].sources) < 2:
+        return "low"
+    gap = ranked[0].score - ranked[1].score if len(ranked) > 1 else 1.0
+    if gap < ONE_VOTE:
+        return "low"
+    return "high" if gap >= 2 * ONE_VOTE else "medium"
+
+
+# --- when (SPEC §8.1, SRE-02 AC3) --------------------------------------------
+
+
+def _first_abnormal(seen: Sequence[Observation], entry: str) -> int | None:
+    """The earliest sustained deviation at the alerting service or anything it reaches."""
+    began = [
+        (o.service, o.first)
+        for o in seen
+        if o.first is not None and (o.verdict == "deviating" or o.signal in ("route", "returned_errors"))
+    ]
+    path = reachable(seen).get(entry, set()) | {entry}
+    traced = any(o.source == "trace" for o in seen)
+    on_path = [first for service, first in began if service in path or not traced]
+    return min(on_path or [first for _, first in began], default=None)
+
+
+def _interval(top: Candidate, first_abnormal: int | None) -> tuple[int | None, int | None]:
+    """A cause starts no later than the first thing it caused."""
+    start = min((t for t in (top.first, first_abnormal) if t is not None), default=None)
+    ends = [o.last for o in top.supporting]
+    return start, None if None in ends else max((e for e in ends if e is not None), default=None)
+
+
+# --- changes (SRE-02 AC4) ----------------------------------------------------
+
+
+def _linked(leader: Candidate, seen: Sequence[Observation], spec: WindowSpec) -> tuple[Observation, ...]:
+    """Changes that an observation ties to the leader. Being recent is not enough."""
+    suspects = {leader.service}
+    if leader.failure_mode == "connectivity":  # then the caller's side of the broken edge can be at fault
+        suspects |= {o.peer for o in leader.supporting if o.service == leader.service and o.peer}
+    began = leader.first
+    linked = []
+    for o in seen:
+        if o.source == "change" and o.service in suspects and o.first is not None and began is not None:
+            # In the comparison window, and before the bucket in which the fault began was over.
+            if spec.start <= o.first < began + spec.step:
+                linked.append(o)
+        elif o.signal == "version" and o.service == leader.service and _only_the_newest_fails(o):
+            linked.append(o)
+    return tuple(linked)
+
+
+def _only_the_newest_fails(split: Observation) -> bool:
+    *older, newest = split.data["versions"]
+    before = sum(v["requests"] for v in older)
+    rate = sum(v["errors"] for v in older) / before if before else 0.0
+    return MARGINS["error_rate"].exceeded(newest["errors"] / max(1, newest["requests"]), rate)
+
+
+# --- the next check ----------------------------------------------------------
+
+_ASK_AGAIN: Mapping[Source, str] = {
+    "trace": "Which of these services fails on its own, and which only passes on what it calls?",
+    "metric": "Which service left its own baseline, and when?",
+    "log": "Which service reports errors of its own?",
+}
+
+
+def _next_check(
+    ranked: Sequence[Candidate],
+    doubt: Doubt | None,
+    linked: Sequence[Observation],
+    silent: Mapping[str, str],
+    seen: Sequence[Observation],
+    spec: WindowSpec,
+    inventory: Inventory,
+) -> NextCheck:
+    """The one query that would most reduce the uncertainty, narrowed to the services it is about."""
+    contenders = [c.service for c in ranked[:2]] or list(inventory.names)
+    later = spec.end + spec.incident * spec.step
+
+    def ask(tool: str, services: Iterable[str], question: str, /, **changed: Any) -> NextCheck:
+        names = list(services)
+        args = {"services": names, "start": spec.start, "end": spec.end, "step_seconds": spec.step}
+        return NextCheck(
+            tool=tool, service=names[0] if len(names) == 1 else None, query=question, args=args | changed
+        )
+
+    order: tuple[Source, ...] = ("trace", "metric", "log") if ranked else ("metric", "trace", "log")
+    for source in order:
+        if TOOL_OF[source] in silent:
+            return ask(TOOL_OF[source], contenders, _ASK_AGAIN[source])
+    if doubt == "nothing_deviates":
+        question = f"Has any service left its baseline by {clock(later)}?"
+        return ask("metric_window", contenders, question, end=later)
+    if doubt is not None:
+        question = f"Does one of the two keep failing by {clock(later)} while the other recovers?"
+        return ask("trace_sample", contenders, question, end=later)
+
+    leader = ranked[0]
+    name = leader.service
+    callers = sorted({o.peer for o in leader.supporting if o.service == name and o.peer})
+    unreachable = leader.failure_mode == "connectivity" and callers
+    recorded = not any(o.source == "change" and o.data.get("coverage") == "not_recorded" for o in seen)
+    if recorded and not linked:
+        about = [name, *callers] if unreachable else [name]
+        question = f"What was deployed or reconfigured at {' or '.join(about)} in the last 24 h?"
+        return ask("list_changes", about, question, start=spec.end - DAY)
+    if unreachable:
+        return ask("search_logs", callers, f"What do the callers log about reaching {name}?", query=name)
+    if leader.failure_mode == "application_error":
+        return ask("search_logs", [name], "What do the failing requests have in common?", query="error")
+    question = f"Is {name} still outside its baseline by {clock(later)}, or has it recovered?"
+    return ask("metric_window", [name], question, end=later)
+
+
+# --- how good the data is (SRE-03 AC3) ---------------------------------------
+
+
+def _warnings(evidence: Evidence, spec: WindowSpec, now: int) -> tuple[str, ...]:
+    out = []
+    if now < spec.end:
+        passed = max(0, now - spec.onset) // spec.step
+        out.append(
+            f"The incident window is still open: {passed} of {spec.incident} minutes had passed. "
+            "Investigating again later will see more."
+        )
+    covered = min(spec.end, now)
+    for tool, source in SOURCE_OF.items():
+        if source not in SCORING_SOURCES:
+            continue
+        newest = max((c.data_until for c in evidence.calls if c.tool == tool and c.data_until), default=None)
+        if newest is not None and covered - newest >= 2 * spec.step:
+            out.append(
+                f"{tool} data is stale: it ends at {clock(newest)}, {duration(covered - newest)} before the "
+                "window does."
+            )
+        judged = [
+            o for o in evidence.observations if o.source == source and o.verdict in ("deviating", "healthy")
+        ]
+        thin = [o for o in judged if o.partial]
+        if thin:
+            [(note, _)] = Counter(n for o in thin for n in o.data.get("notes", ())).most_common(1) or [
+                ("", 0)
+            ]
+            samples = sum(o.sample_size for o in judged)
+            out.append(
+                f"{tool} data is partial for {len(thin)} of {len(judged)} comparisons"
+                f"{f', most often because {note}' if note else ''} ({samples:,} samples in all)."
+            )
+    out += [o.summary for o in evidence.observations if o.data.get("coverage") == "not_recorded"]
+    return tuple(out)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Literal
 
@@ -28,11 +29,14 @@ class Step(BaseModel):
     reason: str = "default evidence"
 
 
+Status = Literal["ok", "error", "timeout", "rejected"]
+
+
 class Outcome(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     step: Step
-    status: Literal["ok", "error", "timeout", "rejected"]
+    status: Status
     latency_ms: int
     observations: list[Observation] = []
     data_until: int | None = None
@@ -43,3 +47,23 @@ class Outcome(BaseModel):
     @property
     def source(self) -> Source:
         return SOURCE_OF[self.step.tool]
+
+
+@dataclass(frozen=True, slots=True)
+class Call:
+    """A tool call as the audit trail remembers it."""
+
+    tool: str
+    round: int
+    args: Mapping[str, Any]
+    status: Status
+    error_code: str | None
+    data_until: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class Evidence:
+    """Everything one investigation has stored so far. Observations carry their evidence ids."""
+
+    calls: tuple[Call, ...] = ()
+    observations: tuple[Observation, ...] = ()
