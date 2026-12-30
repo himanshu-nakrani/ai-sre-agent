@@ -98,11 +98,13 @@ def compare(
     margin: Margin,
     *,
     min_samples: int,
+    until: int | None,
 ) -> Comparison:
     """Compare one bucketed series, oldest first, against its own baseline.
 
     Only increases count. A bucket with too few samples is unusable: it breaks a run and supports nothing.
     Either verdict takes three buckets. Anything in between is insufficient, and not healthy.
+    ``until`` is the time of the newest data the source has for anybody, if it says.
     """
     if len(values) != spec.buckets or len(samples) != spec.buckets:
         raise ValueError(
@@ -140,7 +142,9 @@ def compare(
         return result("insufficient")
 
     # A fresh alert may have no full bucket after it yet. Then the newest ones are the place to look, unless
-    # they are so old that they say nothing about the alert.
+    # they are so old that they say nothing about the alert. A series that fell silent while its source went
+    # on is another matter: nobody knows how it is now.
+    fresh = until is None or until < spec.onset + MIN_INCIDENT_BUCKETS * spec.step
     newest = max(usable)
     if newest < -MIN_RUN:
         return result("insufficient")
@@ -148,7 +152,7 @@ def compare(
     sustained = next((r for r in _runs(abnormal) if len(r) >= MIN_RUN and r[-1] >= must_reach), None)
     if sustained is None:
         latest = [usable[i] for i in range(newest - MIN_RUN + 1, newest + 1) if i in usable]
-        seen = during if len(during) >= MIN_INCIDENT_BUCKETS else latest
+        seen = latest if fresh and len(during) < MIN_INCIDENT_BUCKETS else during
         if len(seen) < MIN_RUN or newest in abnormal or margin.exceeded(median(seen), level):
             return result("insufficient")
         return result("healthy", incident=median(seen))

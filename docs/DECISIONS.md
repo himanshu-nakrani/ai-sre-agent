@@ -66,7 +66,9 @@ fault that is only seen through gaps, or a rise in the last minute.
 
 Straight after an alert there are no three such buckets yet. Then the three newest ones are judged, in both directions,
 and the result is marked partial. If only deviations could be seen that early, the service with the most signals would
-look the guiltiest. Data that ended more than three minutes before the alert says nothing about it.
+look the guiltiest. Data that ended more than three minutes before the alert says nothing about it. The exception holds
+only while the source has nothing newer for anybody. A service that fell silent while others are still heard is not
+healthy: nobody knows how it is.
 
 | Signal | Relative | Absolute floor | Unit |
 |---|---|---|---|

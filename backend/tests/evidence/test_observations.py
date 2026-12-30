@@ -38,6 +38,24 @@ def test_a_truncated_window_is_flagged_in_the_observation_itself() -> None:
     assert "4 of 4 incident buckets" in obs.summary
 
 
+def test_a_service_that_fell_silent_at_the_alert_is_not_healthy() -> None:
+    rows = [(t, "web", "cpu", 2.0) for t in range(0, 40 * 60, 10)]
+    rows += [(t, "cart", "cpu", 2.0) for t in range(0, 30 * 60, 10)]
+    data = MetricData(metrics(*rows), resolution_s=10, latency_stat="p90", data_until=SPEC.end - 10)
+    result = summarise_metrics(data, services=["cart", "web"], signals=["cpu"], **GRID)
+    found = {o.service: o for o in observe(result, SPEC)}
+    assert (found["web"].verdict, found["cart"].verdict) == ("healthy", "insufficient")
+    assert "incident window covers 0 of 10 buckets" in found["cart"].summary, "it says why"
+
+
+def test_a_rise_that_is_too_short_to_count_is_said_to_be_one() -> None:
+    rows = [(t, "cart", "cpu", 40.0 if t >= 38 * 60 else 2.0) for t in range(0, 40 * 60, 10)]
+    data = MetricData(metrics(*rows), resolution_s=10, latency_stat="p90", data_until=SPEC.end - 10)
+    [obs] = observe(summarise_metrics(data, services=["cart"], signals=["cpu"], **GRID), SPEC)
+    assert obs.verdict == "insufficient"
+    assert "abnormal in 2 of 10 incident buckets, but not in 3 in a row" in obs.summary
+
+
 def test_the_same_question_gets_the_same_identity() -> None:
     first, second = observe(metric_result("cpu", 2, 40), SPEC), observe(metric_result("cpu", 2, 40), SPEC)
     assert first[0].source_event_id == second[0].source_event_id

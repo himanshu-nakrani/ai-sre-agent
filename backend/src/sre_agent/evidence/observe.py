@@ -8,7 +8,7 @@ from hashlib import sha256
 from typing import Any
 
 from sre_agent.domain.observation import Observation, ObservationVerdict, Source
-from sre_agent.domain.windows import MARGINS, MIN_BASELINE_BUCKETS, Comparison, WindowSpec, compare
+from sre_agent.domain.windows import MARGINS, MIN_BASELINE_BUCKETS, MIN_RUN, Comparison, WindowSpec, compare
 from sre_agent.evidence.words import clip, clock, duration, percent, quantity, relative, signal_name
 from sre_agent.telemetry.records import UNITS
 from sre_agent.tools.results import (
@@ -55,7 +55,14 @@ def _metrics(result: MetricWindow, spec: WindowSpec) -> list[Observation]:
         if series.signal == "request_rate":
             out.append(_request_rate(series.service, series.values, series.samples, spec))
             continue
-        found = compare(series.values, series.samples, spec, MARGINS[series.signal], min_samples=enough)
+        found = compare(
+            series.values,
+            series.samples,
+            spec,
+            MARGINS[series.signal],
+            min_samples=enough,
+            until=result.data_until,
+        )
         out.append(
             _compared(
                 "metric", series.signal, series.service, f"{series.service} {label}", series.unit, found, spec
@@ -101,10 +108,10 @@ def _request_rate(
 def _traces(result: TraceSample, spec: WindowSpec) -> list[Observation]:
     out: list[Observation] = []
     for path in result.paths:
-        out += _path(path, spec)
+        out += _path(path, spec, result.data_until)
     for service in result.services:
-        out += _service(service, spec)
-    out += [_route(route, spec) for route in result.routes]
+        out += _service(service, spec, result.data_until)
+    out += [_route(route, spec, result.data_until) for route in result.routes]
     if result.sampled:
         note = "the trace source returned a sample, not every trace"
         out = [
@@ -116,7 +123,7 @@ def _traces(result: TraceSample, spec: WindowSpec) -> list[Observation]:
     return out
 
 
-def _path(path: CallPath, spec: WindowSpec) -> list[Observation]:
+def _path(path: CallPath, spec: WindowSpec, until: int | None) -> list[Observation]:
     edge = f"{path.caller} → {path.callee}"
     out = [
         _error_rate(
@@ -128,6 +135,7 @@ def _path(path: CallPath, spec: WindowSpec) -> list[Observation]:
             path.calls,
             path.failures,
             spec,
+            until,
         )
     ]
 
@@ -135,7 +143,7 @@ def _path(path: CallPath, spec: WindowSpec) -> list[Observation]:
         values, samples, what = path.gap_p95_ms, path.gap_samples, "time between caller and callee, p95"
     else:
         values, samples, what = path.latency_p95_ms, path.calls, "call time, p95"
-    found = compare(values, samples, spec, MARGINS["latency"], min_samples=MIN_CALLS)
+    found = compare(values, samples, spec, MARGINS["latency"], min_samples=MIN_CALLS, until=until)
     out.append(
         _compared(
             "trace", "call_latency", path.callee, f"{edge} {what}", "ms", found, spec, peer=path.caller
@@ -145,7 +153,12 @@ def _path(path: CallPath, spec: WindowSpec) -> list[Observation]:
     )
 
     returned = compare(
-        _rates(path.passed_up, path.calls), path.calls, spec, MARGINS["error_rate"], min_samples=MIN_CALLS
+        _rates(path.passed_up, path.calls),
+        path.calls,
+        spec,
+        MARGINS["error_rate"],
+        min_samples=MIN_CALLS,
+        until=until,
     )
     if returned.verdict == "deviating":
         out.append(
@@ -225,7 +238,7 @@ def _unmatched(path: CallPath, spec: WindowSpec) -> list[Observation]:
     ]
 
 
-def _service(service: ServiceSpans, spec: WindowSpec) -> list[Observation]:
+def _service(service: ServiceSpans, spec: WindowSpec, until: int | None) -> list[Observation]:
     name = service.service
     out = [
         _error_rate(
@@ -237,10 +250,18 @@ def _service(service: ServiceSpans, spec: WindowSpec) -> list[Observation]:
             service.requests,
             service.failures,
             spec,
+            until,
         )
     ]
     if service.own_time_known:
-        found = compare(service.own_p95_ms, service.requests, spec, MARGINS["latency"], min_samples=MIN_CALLS)
+        found = compare(
+            service.own_p95_ms,
+            service.requests,
+            spec,
+            MARGINS["latency"],
+            min_samples=MIN_CALLS,
+            until=until,
+        )
         out.append(
             _compared(
                 "trace", "own_latency", name, f"{name} own processing time, p95", "ms", found, spec
@@ -267,7 +288,7 @@ def _service(service: ServiceSpans, spec: WindowSpec) -> list[Observation]:
     return out
 
 
-def _route(route: RouteUse, spec: WindowSpec) -> Observation:
+def _route(route: RouteUse, spec: WindowSpec, until: int | None) -> Observation:
     """What users saw. It says that something is wrong, never where, so it is context."""
     errors = compare(
         _rates(route.errors, route.requests),
@@ -275,8 +296,11 @@ def _route(route: RouteUse, spec: WindowSpec) -> Observation:
         spec,
         MARGINS["error_rate"],
         min_samples=MIN_CALLS,
+        until=until,
     )
-    slow = compare(route.latency_p95_ms, route.requests, spec, MARGINS["latency"], min_samples=MIN_CALLS)
+    slow = compare(
+        route.latency_p95_ms, route.requests, spec, MARGINS["latency"], min_samples=MIN_CALLS, until=until
+    )
     firsts = [c.first for c in (errors, slow) if c.verdict == "deviating" and c.first is not None]
     return _claim(
         "trace",
@@ -350,7 +374,7 @@ def _log_service(
             )
             continue
         values = [float(n) if covered[i] else None for i, n in enumerate(counts)]
-        found = compare(values, covered, spec, MARGINS["error_logs"], min_samples=1)
+        found = compare(values, covered, spec, MARGINS["error_logs"], min_samples=1, until=result.data_until)
         examples = [t for t in service.templates if t.kind == kind]
         obs = _compared("log", signal, name, f"{name} {what}", "lines per minute", found, spec)
         example = f' Most common: "{clip(examples[0].example)}" (×{examples[0].count}).' if examples else ""
@@ -488,7 +512,7 @@ def _compared(
     elif found.verdict == "healthy":
         text = f"{subject} stayed normal: {during}, baseline {before}"
     else:
-        text = f"{subject} cannot be judged"
+        text = f"{subject} cannot be judged: {_why_not(found)}"
     return _claim(
         source,
         signal,
@@ -504,6 +528,14 @@ def _compared(
     )
 
 
+def _why_not(found: Comparison) -> str:
+    why = list(found.notes)
+    if found.abnormal:
+        seen = f"abnormal in {found.abnormal} of {found.incident_buckets} incident buckets"
+        why.append(f"{seen}, but not in {MIN_RUN} in a row")
+    return "; ".join(why) or "too little data"
+
+
 def _error_rate(
     signal: str,
     service: str,
@@ -513,9 +545,10 @@ def _error_rate(
     totals: Sequence[int],
     failures: Sequence[Failure],
     spec: WindowSpec,
+    until: int | None,
 ) -> Observation:
     rates = _rates(errors, totals)
-    found = compare(rates, totals, spec, MARGINS["error_rate"], min_samples=MIN_CALLS)
+    found = compare(rates, totals, spec, MARGINS["error_rate"], min_samples=MIN_CALLS, until=until)
     obs = _compared("trace", signal, service, subject, "fraction of calls", found, spec, peer=peer)
     extra: dict[str, Any] = {"failures": [f.model_dump() for f in failures], "failure_kind": None}
     summary = obs.summary
