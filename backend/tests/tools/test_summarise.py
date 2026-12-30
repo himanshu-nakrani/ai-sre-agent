@@ -89,6 +89,23 @@ def test_the_gap_is_the_client_time_the_server_did_not_spend() -> None:
     assert edge.callee_traced
 
 
+def test_a_p95_is_the_time_that_one_in_twenty_exceeds() -> None:
+    rows = []
+    for n in range(1, 21):
+        rows += [
+            span(f"t{n}", "a", "web", ms=200 + n),
+            span(f"t{n}", "b", "web", parent="a", kind="client", peer="cart", ms=100 + 3 * n),
+            span(f"t{n}", "c", "cart", parent="b", ms=100 + n),
+        ]
+    result = trace_sample(*rows)
+    edge = path(result, "web", "cart")
+    assert edge.latency_p95_ms[0] == 157, "the 19th of 20 calls, in order of time"
+    assert edge.gap_p95_ms[0] == 38, "of the differences, not the difference of two p95"
+    assert service(result, "cart").own_p95_ms[0] == 119
+    assert service(result, "web").own_p95_ms[0] == 96
+    assert result.routes[0].latency_p95_ms[0] == 219
+
+
 def test_own_time_excludes_overlapping_downstream_calls_once() -> None:
     result = trace_sample(
         span("t", "a", "web", ms=100, at=0),
@@ -242,6 +259,74 @@ def test_a_missing_level_falls_back_to_the_message() -> None:
     )
     assert log_service(result, "payment").own_failures == [1, 0, 0]
     assert log_service(result, "payment").lines == [2, 0, 0]
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "worker exited with code = 139 (segmentation fault)",
+        "process failed, exit code = 1",
+        "returning grpc.StatusCode.INTERNAL: assertion failed in ChargeCard",
+        "failed to parse upstream_id field: invalid literal",
+    ],
+)
+def test_a_failure_that_only_sounds_like_a_failed_call_is_the_writers_own(message: str) -> None:
+    result = log_search(log("payment", message, level="error"))
+    assert log_service(result, "payment").own_failures == [1, 0, 0]
+    assert log_service(result, "payment").dependency_failures == [0, 0, 0]
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "charge: code = Internal desc = card number is malformed",
+        "code = DeadlineExceeded",
+        "<_InactiveRpcError of RPC that terminated with: status = StatusCode.INTERNAL details = none>",
+        "Transient error StatusCode.DEADLINE_EXCEEDED encountered while exporting traces",
+        "14 UNAVAILABLE: No connection established",
+        "Error: socket hang up at connResetException",
+        "write tcp 10.0.0.1:8080: broken pipe",
+        "read ECONNRESET",
+        "getaddrinfo EAI_AGAIN payment",
+        "read tcp 10.0.0.1:443: i/o timeout",
+        "upstream request timeout",
+    ],
+)
+def test_a_failed_call_is_recognised_in_the_words_of_every_runtime(message: str) -> None:
+    result = log_search(log("checkout", message, level="error"))
+    assert log_service(result, "checkout").dependency_failures == [1, 0, 0]
+    assert log_service(result, "checkout").own_failures == [0, 0, 0]
+
+
+@pytest.mark.parametrize(
+    "level", ["crit", "CRITICAL", "emerg", "alert", "fail", "E", "F", "ERROR ", "Severe"]
+)
+def test_every_way_to_write_a_severe_level_is_understood(level: str) -> None:
+    result = log_search(log("payment", "disk is full, stopping", level=level))
+    assert log_service(result, "payment").own_failures == [1, 0, 0]
+
+
+@pytest.mark.parametrize("level", ["I", "dbug", "trce", " info", "Verbose"])
+def test_a_harmless_level_makes_a_line_harmless_whatever_it_says(level: str) -> None:
+    result = log_search(log("payment", "0 failed, no error", level=level))
+    assert log_service(result, "payment").own_failures == [0, 0, 0]
+    assert log_service(result, "payment").lines == [1, 0, 0]
+
+
+def test_no_kind_of_line_crowds_out_another() -> None:
+    chatty = [
+        log("payment", f"{word} accepted", at=n / 10)
+        for word in ("charge", "refund", "hold", "release", "quote", "void")
+        for n in range(9)
+    ]
+    result = log_search(
+        *chatty,
+        log("payment", "TypeError: token is undefined", level="error"),
+        log("payment", "could not reach email: connection refused", level="error"),
+        query="accepted",
+    )
+    kinds = [t.kind for t in log_service(result, "payment").templates]
+    assert sorted(kinds) == ["dependency", "match", "match", "match", "match", "match", "own"]
 
 
 def test_similar_lines_share_a_template_with_ids_masked() -> None:

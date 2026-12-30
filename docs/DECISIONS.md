@@ -194,6 +194,11 @@ A ranking is as good as the blame for each single failure, so spans are read by 
 | the time of a call that has no server span | the edge, once such calls became more common or nothing else can be measured. A callee that hangs never finishes its span |
 | a call that goes on after the answer was sent | only the time before the answer is waiting |
 
+Log lines are told apart by their words. One that reports a failed call, in the words of the usual runtimes
+(`rpc error`, `ECONNRESET`, `no healthy upstream`), speaks about somebody else. An exit code, or a status that the
+writer returns itself, does not. Lines of level error and above are failures. A warning, or a line without a level
+anybody knows, is one only if it says so.
+
 The failure behind a rise is the one that grew most beyond its usual share of the calls. It need not be the most common
 one: declined cards are always there.
 

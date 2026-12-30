@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
@@ -56,26 +57,27 @@ _FAILURE_WORDS = (
     r"(?i)\b(error|exception|failed|failure|fatal|panic|traceback|refused|unavailable|"
     r"timed ?out|timeout|unhandled|could not|cannot)\b"
 )
+# How the runtimes say that a call to somebody else failed. An exit code or a status that the writer returns
+# itself is not such a call.
 _DEPENDENCY_WORDS = (
-    r"(?i)rpc error|code = \w+|statuscode\.|unavailable|deadline.?exceeded|"
-    r"connection (refused|reset|closed|error)|"
-    r"no such host|dial tcp|error while dialing|no healthy upstream|econnrefused|enotfound|etimedout|"
-    r"failed to connect|could not (reach|connect)|upstream|name or service not known"
+    r"(?i)rpc error|unavailable|deadline.?exceeded|status ?= ?statuscode\.|"
+    r"code = (cancell?ed|unknown|invalidargument|notfound|alreadyexists|permissiondenied|resourceexhausted|"
+    r"failedprecondition|aborted|outofrange|unimplemented|internal|dataloss|unauthenticated)\b|"
+    r"connection (refused|reset|closed|error)|socket hang up|broken pipe|i/o timeout|"
+    r"econnrefused|econnreset|enotfound|etimedout|eai_again|"
+    r"no such host|dial tcp|error while dialing|name or service not known|"
+    r"failed to connect|could not (reach|connect)|\bupstream\b"
 )
 _LEVELS = {
-    "trace": "debug",
-    "debug": "debug",
-    "information": "info",
-    "info": "info",
-    "notice": "info",
-    "warning": "warn",
-    "warn": "warn",
-    "err": "error",
-    "error": "error",
-    "severe": "error",
-    "critical": "fatal",
-    "fatal": "fatal",
-    "panic": "fatal",
+    spelling: level
+    for level, spellings in {
+        "debug": "trace trce verbose debug dbug fine finer finest t v d",
+        "info": "information info notice config i",
+        "warn": "warning warn w",
+        "error": "error err severe fail e",
+        "fatal": "critical crit fatal panic alert emergency emerg f",
+    }.items()
+    for spelling in spellings.split()
 }
 
 
@@ -639,7 +641,8 @@ def summarise_logs(
     buckets = (end - start) // step
     terms = query.split() if query else []
     message = pl.col("message").fill_null("")
-    level = pl.col("level").str.to_lowercase().replace_strict(_LEVELS, default="unknown")
+    level = pl.col("level").str.strip_chars().str.to_lowercase()
+    level = level.replace_strict(_LEVELS, default="unknown")
     failure = level.is_in(["error", "fatal"]) | (
         level.is_in(["warn", "unknown"]) & message.str.contains(_FAILURE_WORDS)
     )
@@ -724,9 +727,11 @@ def _templates(lines: pl.DataFrame, services: Sequence[str]) -> dict[str, list[L
         slot["first"] = min(slot["first"], row["first"])
         slot["last"] = max(slot["last"], row["last"])
     out: dict[str, list[LogTemplate]] = {}
-    for (service, _, _), slot in sorted(groups.items(), key=lambda kv: (-kv[1]["count"], kv[0])):
-        if len(out.setdefault(service, [])) < TOP:
-            out[service].append(LogTemplate(**slot))
+    shown: Counter[tuple[str, str]] = Counter()
+    for (service, kind, _), slot in sorted(groups.items(), key=lambda kv: (-kv[1]["count"], kv[0])):
+        shown[service, kind] += 1
+        if shown[service, kind] <= TOP:
+            out.setdefault(service, []).append(LogTemplate(**slot))
     return out
 
 
