@@ -127,7 +127,8 @@ async def test_without_its_token_a_source_is_not_asked_at_all(monkeypatch: pytes
         ({"url": "http://source.test", "token": "hunter2"}, "token"),
         ({"url": "http://source.test", "token_env": "SRE_DATABASE_URL"}, "token_env"),
         ({"url": "http://source.test", "token_env": "OPENROUTER_API_KEY"}, "token_env"),
-        ({"url": "http://source.test", "token_file": "/does/not/exist"}, "token_file"),
+        ({"url": "http://source.test", "token_file": "secrets/token"}, "where the worker runs"),
+        ({"url": "http://source.test", "ca_file": "ca.crt"}, "where the worker runs"),
     ],
 )
 def test_settings_never_hold_a_token_and_name_only_variables_made_for_one(
@@ -135,6 +136,18 @@ def test_settings_never_hold_a_token_and_name_only_variables_made_for_one(
 ) -> None:
     with pytest.raises(ValidationError, match=says):
         SourceSettings.model_validate(settings)
+
+
+@pytest.mark.parametrize(
+    ("missing", "code"), [("token_file", "source_refused"), ("ca_file", "source_unavailable")]
+)
+async def test_a_file_that_is_missing_costs_only_the_source_that_needs_it(missing: str, code: str) -> None:
+    fake = Fake(always({"count": 1}), **{missing: "/does/not/exist"})  # on this machine, at least
+    async with fake.source:
+        with pytest.raises(SourceUnavailable, match="there is none in /does/not/exist") as failed:
+            await fake.source.ask(Count, "GET", "/")
+    assert failed.value.code == code
+    assert fake.requests == []
 
 
 def test_a_token_has_one_origin(tmp_path: Path) -> None:

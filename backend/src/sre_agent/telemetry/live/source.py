@@ -20,7 +20,6 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
-    FilePath,
     HttpUrl,
     ValidationError,
     model_validator,
@@ -43,16 +42,26 @@ def _without_credentials(url: HttpUrl) -> HttpUrl:
     return url
 
 
+def _absolute(path: Path) -> Path:
+    if not path.is_absolute():
+        raise ValueError("give the whole path: the file is read where the worker runs, which is elsewhere")
+    return path
+
+
 class SourceSettings(BaseModel):
-    """Where one source is, and what holds its token. This is stored in the database, so never the token."""
+    """Where one source is, and what holds its token. This is stored in the database, so never the token.
+
+    Whether the files exist is not checked here. They are the worker's, and one that is missing should cost
+    the source that needs it, not the whole environment.
+    """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     url: Annotated[HttpUrl, AfterValidator(_without_credentials)]
     # Only variables that are meant for this can be sent to a source.
     token_env: str | None = Field(default=None, pattern=r"^SRE_TOKEN_[A-Z0-9_]+$")
-    token_file: Annotated[FilePath, AfterValidator(Path.resolve)] | None = None
-    ca_file: Annotated[FilePath, AfterValidator(Path.resolve)] | None = None
+    token_file: Annotated[Path, AfterValidator(_absolute)] | None = None
+    ca_file: Annotated[Path, AfterValidator(_absolute)] | None = None
 
     @model_validator(mode="after")
     def _one_token(self) -> Self:
@@ -94,20 +103,15 @@ class Source:
     ) -> None:
         self.name = name
         self._settings = settings
-        self._client = httpx.AsyncClient(
-            base_url=str(settings.url),
-            verify=_trust(settings.ca_file) if settings.ca_file else True,
-            timeout=httpx.Timeout(READ_TIMEOUT_S, connect=CONNECT_TIMEOUT_S, pool=None),
-            limits=httpx.Limits(max_connections=AT_ONCE),
-            trust_env=False,  # a proxy from the environment would be handed the token
-            transport=transport,
-        )
+        self._transport = transport
+        self._client: httpx.AsyncClient | None = None
 
     async def __aenter__(self) -> Self:
         return self
 
     async def __aexit__(self, *_: object) -> None:
-        await self._client.aclose()
+        if self._client:
+            await self._client.aclose()
 
     async def ask[A: Answer](self, answer: type[A], method: str, path: str, **request: Any) -> A:
         """The source's answer, or ``SourceUnavailable`` with a reason that is safe to show."""
@@ -125,8 +129,9 @@ class Source:
 
     async def _fetch(self, method: str, path: str, **request: Any) -> tuple[int, bytes]:
         body = bytearray()
+        client, headers = self._connection(), self._headers()
         try:
-            async with self._client.stream(method, path, headers=self._headers(), **request) as response:
+            async with client.stream(method, path, headers=headers, **request) as response:
                 async for chunk in response.aiter_bytes():
                     body += chunk
                     if len(body) > MAX_BODY:
@@ -136,6 +141,25 @@ class Source:
             raise SourceUnavailable(f"{self.name} did not answer in time", code="source_timeout") from e
         except httpx.HTTPError as e:
             raise self.failed(f"did not give a whole answer ({type(e).__name__})") from e
+
+    def _connection(self) -> httpx.AsyncClient:
+        if self._client is None:
+            authority = self._settings.ca_file
+            try:
+                trusted = _trust(authority) if authority else True
+            except OSError:
+                raise self.failed(
+                    f"needs a certificate authority, and there is none in {authority}"
+                ) from None
+            self._client = httpx.AsyncClient(
+                base_url=str(self._settings.url),
+                verify=trusted,
+                timeout=httpx.Timeout(READ_TIMEOUT_S, connect=CONNECT_TIMEOUT_S, pool=None),
+                limits=httpx.Limits(max_connections=AT_ONCE),
+                trust_env=False,  # a proxy from the environment would be handed the token
+                transport=self._transport,
+            )
+        return self._client
 
     def _headers(self) -> dict[str, str]:
         try:

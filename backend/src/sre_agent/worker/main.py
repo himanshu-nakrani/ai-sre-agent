@@ -58,7 +58,7 @@ OpenTools = Callable[[Environment], AbstractAsyncContextManager[ToolClient]]
 @asynccontextmanager
 async def open_server(environment: Environment) -> AsyncIterator[Server[Any]]:
     """The four tools, bound to one environment's telemetry and to the services it is known to have."""
-    async with open_backend(environment.adapter, environment.config) as backend:
+    async with open_backend(environment.adapter, environment.config, environment.inventory) as backend:
         yield build_server(ToolService(environment.inventory, backend), environment.name)
 
 

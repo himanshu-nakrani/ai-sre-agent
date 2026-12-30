@@ -1,0 +1,11 @@
+{
+  "prometheus": {
+    "url": "http://prometheus:9090"
+  },
+  "jaeger": {
+    "url": "http://jaeger:16686/jaeger/ui"
+  },
+  "opensearch": {
+    "url": "http://opensearch:9200"
+  }
+}
