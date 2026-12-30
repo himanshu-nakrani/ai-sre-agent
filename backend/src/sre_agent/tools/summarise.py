@@ -197,8 +197,8 @@ def summarise_spans(
         .with_columns(_bucket("start_us", start, step, US), (pl.col("start_us") // US).alias("at"))
     )
     asked = pl.col("service").is_in(list(services))
-    servers = frame.filter(pl.col("kind") == "server")
     owned = _with_owner(frame)
+    servers = _without_strays(frame.filter(pl.col("kind") == "server"), owned, known_addresses)
 
     return TraceSample(
         start=start,
@@ -241,6 +241,39 @@ def _with_owner(frame: pl.DataFrame) -> pl.DataFrame:
         rows = rows.join(parents, on=["trace_id", "owner"], how="left")
     owner = pl.when(pl.col("owner_kind") == "server").then("owner").otherwise(None).alias("owner")
     return rows.with_columns(owner).drop("up", "owner_kind")
+
+
+def _without_strays(
+    servers: pl.DataFrame, owned: pl.DataFrame, known: Mapping[str, Sequence[str]]
+) -> pl.DataFrame:
+    """Served requests without those that a wrong address brought here instead of to somebody else.
+
+    They fail because of the caller, and not because of the service that has never heard of them. A proxy is
+    not such a service: it passes them on.
+    """
+    lists = [(service, address) for service, addresses in known.items() for address in addresses]
+    registered = pl.DataFrame(
+        lists, schema={"peer_service": pl.String, "peer_address": pl.String}, orient="row"
+    )
+    calls = owned.filter(pl.col("kind") == "client").select(
+        "trace_id", "span_id", "owner", "peer_service", "peer_address"
+    )
+    astray = (
+        calls.filter(
+            pl.col("peer_address").is_not_null()
+            & pl.col("peer_service").is_in([service for service, addresses in known.items() if addresses])
+        )
+        .join(registered, on=["peer_service", "peer_address"], how="anti")
+        .select("trace_id", pl.col("span_id").alias("parent_id"), "peer_service")
+        .join(servers.select("trace_id", "parent_id", "span_id", "service"), on=["trace_id", "parent_id"])
+        .filter(pl.col("service") != pl.col("peer_service"))
+        .join(
+            calls.select("trace_id", pl.col("owner").alias("span_id"), "peer_service"),
+            on=["trace_id", "span_id", "peer_service"],
+            how="anti",
+        )
+    )
+    return servers.join(astray, on=["trace_id", "span_id"], how="anti")
 
 
 def _calls(owned: pl.DataFrame, servers: pl.DataFrame) -> pl.DataFrame:
@@ -493,15 +526,21 @@ def _unknown_addresses(
     grouped = (
         calls.filter(pl.col("peer_address").is_not_null())
         .group_by("service", "peer_service", "peer_address")
-        .agg(pl.len().alias("calls"), pl.col("at").min().alias("first"), pl.col("at").max().alias("last"))
-        .sort("calls", "peer_address", descending=[True, False])
+        .agg(
+            pl.len().alias("calls"),
+            pl.col("error").count().alias("judged"),
+            pl.col("started_here").sum().alias("failed"),
+            pl.col("at").min().alias("first"),
+            pl.col("at").max().alias("last"),
+        )
+        .sort("failed", "calls", "peer_address", descending=[True, True, False])
     )
-    for caller, callee, address, n, first, last in grouped.iter_rows():
+    for row in grouped.iter_rows(named=True):
+        caller, callee = row.pop("service"), row.pop("peer_service")
         registered = known.get(callee, ())
-        if registered and address not in registered:
-            out.setdefault((caller, callee), []).append(
-                AddressUse(address=address, calls=n, first=first, last=last)
-            )
+        if registered and row["peer_address"] not in registered:
+            use = AddressUse(address=row.pop("peer_address"), **row)
+            out.setdefault((caller, callee), []).append(use)
     return {key: uses[:TOP] for key, uses in out.items()}
 
 

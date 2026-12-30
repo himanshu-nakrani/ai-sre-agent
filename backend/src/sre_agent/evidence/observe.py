@@ -22,6 +22,7 @@ from sre_agent.domain.windows import (
 from sre_agent.evidence.words import clip, clock, duration, percent, quantity, relative, signal_name
 from sre_agent.telemetry.records import UNITS
 from sre_agent.tools.results import (
+    AddressUse,
     CallPath,
     ChangeList,
     Failure,
@@ -239,35 +240,56 @@ def _judged_by_all_of_it(path: CallPath, way: Comparison, unanswered: Comparison
 
 
 def _addresses(path: CallPath, spec: WindowSpec) -> list[Observation]:
-    """A caller dialling an address its callee does not own. Only a new one is evidence."""
+    """A caller dialling an address its callee is not registered at.
+
+    Evidence only if it is new and does not work. One that works says that nobody updated the list.
+    """
     if not path.unknown_addresses:
         return []
-    uses = path.unknown_addresses
-    first, last, calls = min(u.first for u in uses), max(u.last for u in uses), sum(u.calls for u in uses)
-    earlier = sum(1 for i, n in enumerate(path.calls) if n and spec.start + (i + 1) * spec.step <= first)
-    is_new = earlier >= MIN_BASELINE_BUCKETS and last >= spec.onset
-    dialled, notes = ", ".join(u.address for u in uses), list(gaps(path.calls, spec))
-    history = (
-        f"first seen at {clock(first)}"
-        if is_new
-        else "but it was already in use before the incident, so the registered list may be out of date"
-    )
+    wrong = [use for use in path.unknown_addresses if _leads_nowhere(use, path, spec)]
+    shown = wrong or path.unknown_addresses
+    dialled = "; ".join(f"{use.address} ({_history(use, path, spec)})" for use in shown)
+    notes = list(gaps(path.calls, spec))
     return [
         _claim(
             "trace",
             "address_mismatch",
             path.callee,
-            "deviating" if is_new else "context",
-            f"{path.caller} dialled {dialled} for {path.callee}, which is not a registered address of "
-            f"{path.callee}; {history} ({calls} calls).",
+            "deviating" if wrong else "context",
+            f"{path.caller} calls {path.callee} at an address that is not registered for it: {dialled}."
+            f"{'' if wrong else ' The registered list may be out of date.'}",
             spec,
             peer=path.caller,
-            first=first if is_new else None,
-            sample_size=calls,
+            first=min((use.first for use in wrong), default=None),
+            sample_size=sum(use.calls for use in shown),
             partial=bool(notes),
-            data={"addresses": [u.model_dump() for u in uses], "notes": notes},
+            data={"addresses": [use.model_dump() for use in shown], "notes": notes},
         )
     ]
+
+
+def _leads_nowhere(use: AddressUse, path: CallPath, spec: WindowSpec) -> bool:
+    in_use = use.last >= spec.onset and _is_new(use, path, spec)
+    return in_use and use.judged >= MIN_CALLS and 2 * use.failed >= use.judged
+
+
+def _is_new(use: AddressUse, path: CallPath, spec: WindowSpec) -> bool:
+    before = [n for i, n in enumerate(path.calls) if spec.start + (i + 1) * spec.step <= use.first]
+    return sum(1 for n in before if n) >= MIN_BASELINE_BUCKETS
+
+
+def _history(use: AddressUse, path: CallPath, spec: WindowSpec) -> str:
+    if use.last < spec.onset:
+        when = "not dialled since the alert"
+    elif _is_new(use, path, spec):
+        when = f"first dialled at {clock(use.first)}"
+    elif use.first < spec.onset:
+        when = "already in use before the alert"
+    else:
+        when = "too few earlier calls to tell whether it is new"
+    if not use.judged:
+        return f"{when}, not recorded whether its {use.calls} calls failed"
+    return f"{when}, {use.failed} of {use.judged} calls to it failed"
 
 
 def _unmatched(path: CallPath, spec: WindowSpec) -> list[Observation]:

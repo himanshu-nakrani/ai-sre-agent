@@ -5,8 +5,10 @@ Every test starts from spans and ends at the claims made about them (docs/DECISI
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from typing import Any
+
+import pytest
 
 from sre_agent.domain.observation import Observation
 from sre_agent.domain.ranking import rank
@@ -19,6 +21,7 @@ from tests.builders import BASE, span, spans
 
 SPEC = WindowSpec(onset=BASE + 30 * 60)
 Rows = list[dict[str, Any]]
+Known = Mapping[str, tuple[str, ...]]  # the registered addresses of each service
 
 
 def requests(per_minute: int = 12) -> Iterator[tuple[str, float, bool]]:
@@ -28,12 +31,12 @@ def requests(per_minute: int = 12) -> Iterator[tuple[str, float, bool]]:
         yield f"t{n}", at, at >= 30 * 60
 
 
-def summary(rows: Rows, services: Iterable[str] = ()) -> TraceSample:
+def summary(rows: Rows, services: Iterable[str] = (), known: Known | None = None) -> TraceSample:
     named = {r["service"] for r in rows} | {r["peer_service"] for r in rows if r["peer_service"]}
     return summarise_spans(
         SpanData(spans(*rows), data_until=SPEC.end),
         services=sorted(services or named),
-        known_addresses={},
+        known_addresses=known or {},
         start=SPEC.start,
         end=SPEC.end,
         step=SPEC.step,
@@ -55,10 +58,9 @@ class Seen(dict[tuple[str, str, str], Observation]):
         return [c.service for c in rank(self.values(), SPEC)]
 
 
-def look(rows: Rows, services: Iterable[str] = ()) -> Seen:
-    return Seen(
-        {(o.signal, o.peer or "", o.service or ""): o for o in observe(summary(rows, services), SPEC)}
-    )
+def look(rows: Rows, services: Iterable[str] = (), known: Known | None = None) -> Seen:
+    claims = observe(summary(rows, services, known), SPEC)
+    return Seen({(o.signal, o.peer or "", o.service or ""): o for o in claims})
 
 
 def served(trace: str, name: str, caller: str, callee: str, *, at: float, ms: float, **said: Any) -> Rows:
@@ -526,3 +528,148 @@ def test_the_split_by_version_says_whose_failures_it_counts() -> None:
         )
     text = look(rows).text("version", "checkout")
     assert "0 of 120 requests failed inside checkout" in text
+
+
+# --- an address that is not the callee's -------------------------------------
+
+REGISTERED: Known = {"payment": ("payment:50051",), "cart": ("cart:7070",)}
+
+
+def charge(trace: str, at: float, address: str, *, works: bool | None) -> Rows:
+    """Checkout calls payment somewhere. Payment answers if that is the right place."""
+    call = span(trace, "call", "checkout", parent="root", kind="client", peer="payment", at=at, ms=20)
+    call |= {"peer_address": address, "error": None if works is None else not works}
+    if works is False:
+        call |= {"status_code": "14", "status_message": "connection refused"}
+    answer = [] if works is False else [span(trace, "served", "payment", parent="call", at=at, ms=10)]
+    return [span(trace, "root", "checkout", at=at, ms=50, error=works is False), call, *answer]
+
+
+def test_a_new_address_that_works_is_a_list_nobody_updated() -> None:
+    """Payment moved to another host. Naming it for that would send people to a service that is fine."""
+    rows: Rows = []
+    for t, at, bad in requests():
+        rows += charge(t, at, "payment-b:50051" if bad else "payment:50051", works=True)
+    seen = look(rows, known=REGISTERED)
+    assert seen.verdict("address_mismatch", "payment", "checkout") == "context"
+    assert "0 of 120 calls to it failed" in seen.text("address_mismatch", "payment", "checkout")
+    assert "may be out of date" in seen.text("address_mismatch", "payment", "checkout")
+    assert seen.suspects == []
+
+
+def test_a_new_address_that_does_not_work_is_evidence() -> None:
+    rows: Rows = []
+    for t, at, bad in requests():
+        rows += charge(t, at, "nowhere:50051" if bad else "payment:50051", works=not bad)
+    found = look(rows, known=REGISTERED)["address_mismatch", "checkout", "payment"]
+    assert (found.verdict, found.first) == ("deviating", SPEC.onset)
+    assert "120 of 120 calls to it failed" in found.summary
+    assert "out of date" not in found.summary
+
+
+def test_a_destination_that_worked_for_a_while_is_not_a_wrong_one() -> None:
+    """Payment moved, and a quarter of an hour later it broke. The new address is not what broke it."""
+    rows: Rows = []
+    for t, at, bad in requests():
+        rows += charge(t, at, "payment-b:50051" if at >= 15 * 60 else "payment:50051", works=not bad)
+    seen = look(rows, known=REGISTERED)
+    assert seen.verdict("address_mismatch", "payment", "checkout") == "context"
+    assert seen.verdict("call_errors", "payment", "checkout") == "deviating"
+    assert seen.suspects[0] == "payment"
+
+
+def test_only_the_address_that_does_not_work_is_held_against_the_connection() -> None:
+    """Payment has six more that nobody registered, and each of them is used more often."""
+    rows: Rows = []
+    for n, (t, at, bad) in enumerate(requests(per_minute=24)):
+        fails = bad and n % 4 == 0
+        rows += charge(t, at, "nowhere:50051" if fails else f"payment-{n % 6}:50051", works=not fails)
+    seen = look(rows, known=REGISTERED)
+    assert seen.verdict("address_mismatch", "payment", "checkout") == "deviating"
+    assert "nowhere:50051" in seen.text("address_mismatch", "payment", "checkout")
+    assert "payment-1:50051" not in seen.text("address_mismatch", "payment", "checkout")
+
+
+def test_an_address_is_new_only_where_there_were_calls_before_it() -> None:
+    rows = [r for t, at, bad in requests() if bad for r in charge(t, at, "nowhere:50051", works=False)]
+    assert look(rows, known=REGISTERED).verdict("address_mismatch", "payment", "checkout") == "context"
+
+
+def test_an_address_whose_calls_recorded_no_status_is_not_said_to_work() -> None:
+    rows: Rows = []
+    for t, at, bad in requests():
+        rows += charge(t, at, "nowhere:50051" if bad else "payment:50051", works=None)
+    seen = look(rows, known=REGISTERED)
+    assert seen.verdict("address_mismatch", "payment", "checkout") == "context"
+    assert "not recorded" in seen.text("address_mismatch", "payment", "checkout")
+
+
+def test_an_address_that_is_out_of_use_again_explains_nothing() -> None:
+    """A mistake that was made and undone ten minutes before the alert."""
+    rows: Rows = []
+    for t, at, _ in requests():
+        mistake = 15 * 60 <= at < 20 * 60
+        rows += charge(t, at, "nowhere:50051" if mistake else "payment:50051", works=not mistake)
+    seen = look(rows, known=REGISTERED)
+    assert seen.verdict("address_mismatch", "payment", "checkout") == "context"
+    assert "not dialled since the alert" in seen.text("address_mismatch", "payment", "checkout")
+
+
+def answered(address: str, by: str, *, since: float, says: str) -> Rows:
+    """From some time on, checkout dials ``address`` for payment. Whoever is there answers with an error."""
+    rows: Rows = []
+    for t, at, _ in requests():
+        rows += served(f"{t}-cart", "call", "web", "cart", at=at, ms=10)
+        if at < since:
+            rows += charge(t, at, "payment:50051", works=True)
+            continue
+        rows += charge(t, at, address, works=False)
+        rows.append(span(t, "answer", by, parent="call", at=at, ms=5, error=True, message=says))
+    return rows
+
+
+def test_a_service_that_gets_requests_meant_for_another_one_is_not_to_blame() -> None:
+    seen = look(answered("cart:7070", "cart", since=30 * 60, says="unknown service"), known=REGISTERED)
+    assert seen.verdict("own_errors", "cart") == "healthy"
+    assert seen.verdict("call_errors", "payment", "checkout") == "deviating"
+    assert seen.verdict("address_mismatch", "payment", "checkout") == "deviating"
+    assert seen.suspects[0] == "payment"
+    assert "cart" not in seen.suspects
+
+
+def test_a_service_answers_for_its_errors_wherever_it_is_reached() -> None:
+    rows = answered("payment-b:50051", "payment", since=30 * 60, says="card reader offline")
+    seen = look(rows, known=REGISTERED)
+    assert seen.verdict("own_errors", "payment") == "deviating"
+    assert seen.verdict("call_errors", "payment", "checkout") == "healthy"
+
+
+@pytest.mark.parametrize("known", [REGISTERED, {}, {"payment": ()}])
+def test_a_service_that_was_reached_on_purpose_answers_for_its_errors(known: Known) -> None:
+    """A canary answers at payment's address under its own name. Without a list, no address is wrong."""
+    rows: Rows = []
+    for t, at, bad in requests():
+        failed = {"error": bad, "message": "bad build" if bad else None}
+        said = {"address": "payment:50051", "inside": failed, **failed}
+        call, answer = served(t, "call", "checkout", "payment", at=at, ms=10, **said)
+        rows += [span(t, "root", "checkout", at=at, ms=50, **failed), call, answer | {"service": "canary"}]
+    seen = look(rows, known=known)
+    assert seen.verdict("own_errors", "canary") == "deviating"
+    assert seen.verdict("call_errors", "payment", "checkout") == "healthy"
+
+
+def test_a_proxy_is_on_the_way_and_not_the_wrong_place() -> None:
+    rows: Rows = []
+    for t, at, bad in requests():
+        failed = {"error": bad, "message": "no funds" if bad else None}
+        rows.append(span(t, "root", "checkout", at=at, ms=50, **failed))
+        for n, (name, kind) in enumerate(
+            (("checkout", "client"), ("proxy", "server"), ("proxy", "client"), ("payment", "server"))
+        ):
+            to = {"peer": "payment", "address": "proxy:80"} if kind == "client" else {}
+            parent = f"{n - 1}" if n else "root"
+            rows.append(span(t, f"{n}", name, parent=parent, kind=kind, at=at, ms=20 - n, **to, **failed))
+    seen = look(rows, known=REGISTERED)
+    assert seen.verdict("call_errors", "payment", "checkout") == "healthy", "payment itself answered"
+    assert seen.verdict("own_errors", "payment") == "deviating"
+    assert seen.verdict("own_errors", "proxy") == "healthy"

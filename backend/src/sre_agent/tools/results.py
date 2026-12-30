@@ -57,6 +57,8 @@ class Failure(_Model):
 class AddressUse(_Model):
     address: str
     calls: int
+    judged: int  # calls that recorded whether they failed
+    failed: int  # of those, the ones that failed on their way there
     first: int
     last: int
 

@@ -273,7 +273,7 @@ def test_an_address_that_was_always_unregistered_is_a_stale_list_not_a_fault() -
     result = trace_result(rows, {"payment": ("payment:9999",)})
     [obs] = [o for o in observe(result, SPEC) if o.signal == "address_mismatch"]
     assert obs.verdict == "context"
-    assert "already in use before the incident" in obs.summary
+    assert "already in use before the alert" in obs.summary
 
 
 def test_errors_passed_up_by_a_callee_are_explained_but_never_scored_on_the_edge() -> None:

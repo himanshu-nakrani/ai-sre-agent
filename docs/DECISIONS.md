@@ -162,6 +162,7 @@ A ranking is as good as the blame for each single failure, so spans are read by 
 | a failed call whose server span failed as well | the callee returned it: it began there or further down |
 | a failed call whose callee was still busy when the caller gave up | the same, because the answer came too late. Either the code says that time ran out and the callee took at least 90% of the wait, or there is no code and it took longer than the wait |
 | any other failed call | the edge between the two |
+| a request that a wrong address brought to another service | the edge between the caller and the service it meant. The one that answered has never heard of such requests and is not at fault. If it passes them on, it is a proxy and simply on the way |
 | a failed request that made a failed call to a named service | not inside this service, provided that requests mostly fail along with that call, or at least twice as often as when it works. Otherwise the call is retried or ignored, and explains nothing |
 | any other failed request | inside the service. A failed call to something without a name, such as its own database, belongs here |
 | a failed request, while failed calls lost their parent span | inside the service only if there are clearly more failed requests than such calls |
@@ -238,9 +239,15 @@ change is listed as an alternative with nothing but its timing against it.
 ## 6. Missing spans are never proof (§3.2)
 
 `connectivity` needs positive client-side evidence: a connection-class error on the client span, or a dialled address
-that is not one of the callee's known addresses. Calls with no matching server span are reported as inconclusive, along
-with how often they matched in the baseline. If such calls also take longer than calls used to, that wait is evidence.
+that is wrong. Calls with no matching server span are reported as inconclusive, along with how often they matched in the
+baseline. If such calls also take longer than calls used to, that wait is evidence.
 It speaks of a slow callee, not of an unreachable one.
+
+An address is wrong if it is not registered for the callee, new, still in use since the alert, and most calls to it
+fail. The spec asks for the connection error **and** the mismatch, and each of these conditions keeps an innocent case
+out: a service that moved and works there, a list that nobody updated, a mistake that was undone before the alert, and a
+new address that worked until something else broke. In all of them the address is context, and the report says how many
+calls to it failed.
 
 ## 7. Names
 
