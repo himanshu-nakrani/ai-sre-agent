@@ -69,6 +69,21 @@ def test_request_rate_is_context_and_never_a_symptom() -> None:
     assert "10" in obs.summary
 
 
+def test_traffic_leaves_out_minutes_that_were_hardly_measured() -> None:
+    """Two samples are not a minute, and a minute without data is not one without traffic."""
+    rows = [(t, "web", "request_rate", 80.0) for t in range(20 * 60, 33 * 60, 10)]
+    rows += [(t, "web", "request_rate", 4.0) for t in (33 * 60, 33 * 60 + 10)]
+    data = MetricData(metrics(*rows), resolution_s=10, latency_stat="p90", data_until=BASE + 33 * 60 + 10)
+    [traffic] = observe(summarise_metrics(data, services=["web"], signals=["request_rate"], **GRID), SPEC)
+    assert (traffic.data["baseline"], traffic.data["incident"]) == (80.0, 80.0)
+    assert traffic.partial
+    assert traffic.data["notes"] == [
+        "baseline covers 10 of 30 buckets",
+        "incident window covers 4 of 10 buckets",
+        "1 of 10 incident buckets had too few samples",
+    ]
+
+
 def trace_result(rows, known=None, *, sampled=False):  # type: ignore[no-untyped-def]
     return summarise_spans(
         SpanData(spans(*rows), data_until=SPEC.end, sampled=sampled),
@@ -116,6 +131,25 @@ def test_an_unreachable_callee_yields_positive_and_inconclusive_evidence() -> No
     assert "inconclusive" in missing.summary
 
 
+def test_sums_over_a_cut_window_are_flagged_as_well() -> None:
+    """SRE-03 AC3. They have no buckets of their own to be missing, so it has to be said."""
+    rows = [
+        r
+        for i in range(12 * 14)
+        for r in checkout_trace(i, 20 * 60 + i * 5, connect=20 * 60 + i * 5 < 30 * 60)
+    ]
+    for row in rows:
+        if row["service"] == "checkout":
+            row["version"] = "2.0" if row["start_us"] >= (BASE + 30 * 60) * 1_000_000 else "1.9"
+    found = {o.signal: o for o in observe(trace_result(rows, {"payment": ("payment:50051",)}), SPEC)}
+    for signal in ("unmatched_calls", "address_mismatch", "version"):
+        assert found[signal].partial, signal
+        assert found[signal].data["notes"] == [
+            "baseline covers 10 of 30 buckets",
+            "incident window covers 4 of 10 buckets",
+        ]
+
+
 def test_error_rates_need_enough_requests_to_mean_anything() -> None:
     rows = [r for i in range(80) for r in checkout_trace(i, i * 30, connect=i * 30 < 30 * 60)]
     result = trace_result(rows)
@@ -131,6 +165,65 @@ def test_own_failures_and_dependency_failures_are_separate_log_observations() ->
     assert found["error_logs"].verdict == "deviating"
     assert "Unhandled exception" in found["error_logs"].summary
     assert found["dependency_logs"].verdict == "healthy"
+
+
+def log_claims(rows, *, until: int, services=("payment", "web")):  # type: ignore[no-untyped-def]
+    data = LogData(logs(*rows), data_until=BASE + until)
+    result = summarise_logs(data, services=list(services), query="ok", **GRID)
+    return {(o.service, o.signal): o for o in observe(result, SPEC)}
+
+
+def chatter(service: str, start: int, end: int, *, every: int = 5):  # type: ignore[no-untyped-def]
+    return [log(service, "ok", at=t) for t in range(start, end, every)]
+
+
+def test_errors_that_were_still_coming_when_the_logs_end_are_not_over() -> None:
+    """The last minute has few of them because it has few seconds."""
+    until = 34 * 60 + 10
+    rows = chatter("payment", 0, until)
+    rows += [log("payment", "Unhandled exception", at=t, level="error") for t in range(30 * 60, until, 12)]
+    errors = log_claims(rows, until=until - 1)["payment", "error_logs"]
+    assert (errors.verdict, errors.last) == ("deviating", None)
+    assert "incident window covers 4 of 10 buckets" in errors.data["notes"]
+
+
+def test_a_minute_that_has_only_begun_counts_once_it_has_too_many_errors() -> None:
+    """More can only be added to it, so it will not turn out to be normal."""
+    until = 34 * 60 + 10
+    rows = chatter("payment", 0, until)
+    rows += [log("payment", "Unhandled exception", at=t, level="error") for t in range(32 * 60, until, 2)]
+    errors = log_claims(rows, until=until - 1)["payment", "error_logs"]
+    assert (errors.verdict, errors.first) == ("deviating", BASE + 32 * 60)
+    assert errors.data["values"][30:36] == [0, 0, 30, 30, 5, None]
+
+
+def test_silence_from_everybody_is_a_gap_and_not_a_time_without_errors() -> None:
+    """Log shipping broke a minute after the alert. One late line does not vouch for the minutes between."""
+    rows = [*chatter("payment", 0, 31 * 60), *chatter("web", 0, 31 * 60), log("web", "ok", at=39 * 60 + 50)]
+    rows += chatter("ad", 0, 31 * 60, every=600)
+    found = log_claims(rows, until=39 * 60 + 50, services=("payment", "web", "ad"))
+    for service in ("payment", "web", "ad"):
+        assert found[service, "error_logs"].verdict == "insufficient", service
+        assert found[service, "log_matches"].partial, service
+
+
+def test_a_service_that_always_writes_and_then_does_not_is_not_free_of_errors() -> None:
+    """It is known to write a lot even if only the last 12 minutes before the alert were kept."""
+    rows = [*chatter("web", 18 * 60, 40 * 60), *chatter("payment", 18 * 60, 30 * 60)]
+    found = log_claims(rows, until=40 * 60 - 5)
+    assert found["web", "error_logs"].verdict == "healthy"
+    assert found["web", "error_logs"].data["notes"] == ["baseline covers 12 of 30 buckets"]
+    silent = found["payment", "error_logs"]
+    assert silent.verdict == "insufficient"
+    assert "wrote nothing in 10 of 10 minutes since the alert, and usually writes 12 lines a minute" in (
+        silent.summary
+    )
+
+
+def test_a_service_that_rarely_writes_may_be_silent() -> None:
+    rows = [*chatter("web", 0, 40 * 60), *chatter("payment", 0, 40 * 60, every=600)]
+    quiet = log_claims(rows, until=SPEC.end - BASE)["payment", "error_logs"]
+    assert (quiet.verdict, quiet.partial) == ("healthy", False)
 
 
 def test_a_service_that_logged_nothing_supports_no_claim() -> None:

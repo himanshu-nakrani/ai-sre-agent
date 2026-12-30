@@ -53,8 +53,17 @@ Archive files that could reveal the answer (`inject_time.txt`, `cluster_info.jso
 `pod-node-*.csv`, directory names) never enter the blind export.
 
 ### 2.3 The incident window is bounded by the data
-Every tool result carries `data_until`. A window that ends early is flagged stale or partial with its bucket counts.
-One dev case has only 209 s of telemetry after injection, so this path is exercised by real data.
+Every tool result carries `data_until`. A window that ends early is flagged stale or partial with its bucket counts, and
+so is every sum over such a window. One dev case has only 209 s of telemetry after injection, so this path is exercised
+by real data.
+
+A minute without data is a gap. Only logs can be silent for a good reason, which takes three rules:
+
+- A minute counts once the source has got to its last quarter. A minute that is cut short has too few lines, not few
+  errors. If it already has too many, it counts at once.
+- Whoever writes ten or more lines a minute does not fall silent by chance. If such a service writes nothing, lines are
+  missing or it no longer runs, and neither means "no errors". The report says that it fell silent.
+- Anybody else's silence is a real zero, as long as the source as a whole was heard in that minute.
 
 ## 3. Window comparison (§8.1)
 

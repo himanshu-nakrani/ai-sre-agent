@@ -118,7 +118,7 @@ def compare(
     }
     before = [v for i, v in usable.items() if i < 0]
     during = [v for i, v in usable.items() if i >= 0]
-    notes = _coverage_notes(values, samples, spec, len(before), len(during))
+    notes = gaps([0 if v is None else n for v, n in zip(values, samples, strict=True)], spec, min_samples)
     level = median(before) if before else 0.0
     abnormal = sorted(i for i, v in usable.items() if margin.exceeded(v, level)) if before else []
 
@@ -182,18 +182,14 @@ def _runs(indexes: Sequence[int]) -> list[list[int]]:
     return runs
 
 
-def _coverage_notes(
-    values: Sequence[float | None], samples: Sequence[int], spec: WindowSpec, before: int, during: int
-) -> tuple[str, ...]:
+def gaps(samples: Sequence[int], spec: WindowSpec, min_samples: int = 1) -> tuple[str, ...]:
+    """What is missing from both windows, in words. Nothing at all when every bucket has enough samples."""
     notes: list[str] = []
-    for name, part, used, total in (
-        ("baseline", slice(0, spec.baseline), before, spec.baseline),
-        ("incident", slice(spec.baseline, None), during, spec.incident),
-    ):
-        measured = sum(1 for v, n in zip(values[part], samples[part], strict=True) if v is not None and n > 0)
-        if measured < total:
+    for name, part in (("baseline", samples[: spec.baseline]), ("incident", samples[spec.baseline :])):
+        measured = sum(1 for n in part if n > 0)
+        if measured < len(part):
             covers = "baseline" if name == "baseline" else "incident window"
-            notes.append(f"{covers} covers {measured} of {total} buckets")
-        if thin := measured - used:
-            notes.append(f"{thin} of {total} {name} buckets had too few samples")
+            notes.append(f"{covers} covers {measured} of {len(part)} buckets")
+        if thin := sum(1 for n in part if 0 < n < min_samples):
+            notes.append(f"{thin} of {len(part)} {name} buckets had too few samples")
     return tuple(notes)

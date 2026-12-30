@@ -6,10 +6,19 @@ import math
 from collections.abc import Sequence
 from dataclasses import replace
 from hashlib import sha256
+from statistics import median
 from typing import Any
 
 from sre_agent.domain.observation import Observation, ObservationVerdict, Source
-from sre_agent.domain.windows import MARGINS, MIN_BASELINE_BUCKETS, MIN_RUN, Comparison, WindowSpec, compare
+from sre_agent.domain.windows import (
+    MARGINS,
+    MIN_BASELINE_BUCKETS,
+    MIN_RUN,
+    Comparison,
+    WindowSpec,
+    compare,
+    gaps,
+)
 from sre_agent.evidence.words import clip, clock, duration, percent, quantity, relative, signal_name
 from sre_agent.telemetry.records import UNITS
 from sre_agent.tools.results import (
@@ -28,6 +37,7 @@ from sre_agent.tools.results import (
 )
 
 MIN_CALLS = 10  # below this many calls in a bucket, a rate or a p95 says nothing
+TALKATIVE = 10  # lines a minute: whoever writes that many does not fall silent by chance
 
 
 def observe(result: ToolResult, spec: WindowSpec) -> list[Observation]:
@@ -56,7 +66,7 @@ def _metrics(result: MetricWindow, spec: WindowSpec) -> list[Observation]:
     for series in result.series:
         label = signal_name(series.signal, series.stat)
         if series.signal == "request_rate":
-            out.append(_request_rate(series.service, series.values, series.samples, spec))
+            out.append(_request_rate(series.service, series.values, series.samples, enough, spec))
             continue
         found = compare(
             series.values,
@@ -87,11 +97,12 @@ def _metrics(result: MetricWindow, spec: WindowSpec) -> list[Observation]:
 
 
 def _request_rate(
-    service: str, values: Sequence[float | None], samples: Sequence[int], spec: WindowSpec
+    service: str, values: Sequence[float | None], samples: Sequence[int], enough: int, spec: WindowSpec
 ) -> Observation:
+    values = [v if n >= enough else None for v, n in zip(values, samples, strict=True)]
     before = _mean([v for v in values[: spec.baseline] if v is not None])
     during = _mean([v for v in values[spec.baseline :] if v is not None])
-    unit = UNITS["request_rate"]
+    unit, notes = UNITS["request_rate"], list(gaps(samples, spec, enough))
     return _claim(
         "metric",
         "request_rate",
@@ -100,8 +111,14 @@ def _request_rate(
         f"{service} traffic: {quantity(before, unit)} before the alert, {quantity(during, unit)} after.",
         spec,
         sample_size=sum(samples),
-        partial=before is None or during is None,
-        data={"baseline": before, "incident": during, "unit": unit, "values": _rounded(values)},
+        partial=bool(notes),
+        data={
+            "baseline": before,
+            "incident": during,
+            "unit": unit,
+            "notes": notes,
+            "values": _rounded(values),
+        },
     )
 
 
@@ -229,7 +246,7 @@ def _addresses(path: CallPath, spec: WindowSpec) -> list[Observation]:
     first, last, calls = min(u.first for u in uses), max(u.last for u in uses), sum(u.calls for u in uses)
     earlier = sum(1 for i, n in enumerate(path.calls) if n and spec.start + (i + 1) * spec.step <= first)
     is_new = earlier >= MIN_BASELINE_BUCKETS and last >= spec.onset
-    dialled = ", ".join(u.address for u in uses)
+    dialled, notes = ", ".join(u.address for u in uses), list(gaps(path.calls, spec))
     history = (
         f"first seen at {clock(first)}"
         if is_new
@@ -247,7 +264,8 @@ def _addresses(path: CallPath, spec: WindowSpec) -> list[Observation]:
             peer=path.caller,
             first=first if is_new else None,
             sample_size=calls,
-            data={"addresses": [u.model_dump() for u in uses]},
+            partial=bool(notes),
+            data={"addresses": [u.model_dump() for u in uses], "notes": notes},
         )
     ]
 
@@ -258,6 +276,7 @@ def _unmatched(path: CallPath, spec: WindowSpec) -> list[Observation]:
     calls_before, calls_after = _split(path.calls, spec)
     lost_before, lost_after = _split(path.unmatched, spec)
     before, after = _share(lost_before, calls_before), _share(lost_after, calls_after)
+    notes = list(gaps(path.calls, spec))
     return [
         _claim(
             "trace",
@@ -270,7 +289,8 @@ def _unmatched(path: CallPath, spec: WindowSpec) -> list[Observation]:
             spec,
             peer=path.caller,
             sample_size=calls_after,
-            data={"baseline": before, "incident": after, "unit": "fraction of calls"},
+            partial=bool(notes),
+            data={"baseline": before, "incident": after, "unit": "fraction of calls", "notes": notes},
         )
     ]
 
@@ -285,6 +305,7 @@ def _more_are_unmatched(path: CallPath, spec: WindowSpec) -> bool:
 def _service(service: ServiceSpans, spec: WindowSpec, until: int | None) -> list[Observation]:
     out = [_own_errors(service, spec, until), _own_time(service, spec, until)]
     if len(service.versions) > 1:
+        notes = list(gaps(service.requests, spec))
         out.append(
             _claim(
                 "trace",
@@ -296,7 +317,8 @@ def _service(service: ServiceSpans, spec: WindowSpec, until: int | None) -> list
                 spec,
                 first=service.versions[-1].first,
                 sample_size=sum(v.requests for v in service.versions),
-                data={"versions": [v.model_dump() for v in service.versions]},
+                partial=bool(notes),
+                data={"versions": [v.model_dump() for v in service.versions], "notes": notes},
             )
         )
     return out
@@ -417,19 +439,39 @@ def _logs(result: LogSearch, spec: WindowSpec) -> list[Observation]:
 
 
 def _log_coverage(result: LogSearch, spec: WindowSpec) -> list[int]:
-    """1 for each bucket the log source covers. Silence from one service inside that range is a real zero."""
-    written = [i for service in result.services for i, n in enumerate(service.lines) if n]
-    if not written:
-        return [0] * spec.buckets
+    """1 for each bucket the log source covers from end to end, 0 for the others."""
+    lines = [sum(n) for n in zip(*(s.lines for s in result.services), strict=True)]
+    first = next((i for i, n in enumerate(lines) if n), spec.buckets)
     until = result.data_until if result.data_until is not None else spec.end
-    last = max(max(written), min(spec.buckets - 1, (until - spec.start) // spec.step))
-    return [1 if min(written) <= i <= last else 0 for i in range(spec.buckets)]
+    # Few minutes have a line in their last second. One in the last quarter shows that they were covered.
+    over = (until + spec.step // 4 - spec.start) // spec.step
+    return _heard(lines, [1 if first <= i < over else 0 for i in range(spec.buckets)], spec)
+
+
+def _usual_lines(lines: Sequence[int], covered: Sequence[int], spec: WindowSpec) -> float:
+    before = [n for i, n in enumerate(lines[: spec.baseline]) if covered[i]]
+    return median(before) if before else 0.0
+
+
+def _heard(lines: Sequence[int], covered: Sequence[int], spec: WindowSpec) -> list[int]:
+    """The covered buckets without those in which a talkative writer is silent: there, lines are missing.
+
+    Silence from anybody else is a real zero.
+    """
+    talkative = _usual_lines(lines, covered, spec) >= TALKATIVE
+    return [0 if talkative and not n else c for n, c in zip(lines, covered, strict=True)]
 
 
 def _log_service(
     service: LogService, result: LogSearch, covered: Sequence[int], spec: WindowSpec
 ) -> list[Observation]:
     name, lines = service.service, sum(service.lines)
+    heard = _heard(service.lines, covered, spec)
+    since = sum(covered[spec.baseline :])
+    silent = since - sum(heard[spec.baseline :])
+    usual = _usual_lines(service.lines, covered, spec)
+    why = f"it wrote nothing in {silent} of {since} minutes since the alert, and usually writes {usual:.0f}"
+    fell_silent = (f"{why} lines a minute",) if silent else ()
     out: list[Observation] = []
     for signal, kind, counts, what in (
         ("error_logs", "own", service.own_failures, "own error lines"),
@@ -448,8 +490,15 @@ def _log_service(
                 )
             )
             continue
-        values = [float(n) if covered[i] else None for i, n in enumerate(counts)]
-        found = compare(values, covered, spec, MARGINS["error_logs"], min_samples=1, until=result.data_until)
+        margin, normal = MARGINS["error_logs"], _usual_lines(counts, heard, spec)
+        # The newest minute may have only begun. It can still get more lines, so too many are too many.
+        values = [
+            float(n) if known or margin.exceeded(n, normal) else None
+            for n, known in zip(counts, heard, strict=True)
+        ]
+        counted = [int(v is not None) for v in values]
+        found = compare(values, counted, spec, margin, min_samples=1, until=result.data_until)
+        found = replace(found, notes=(*fell_silent, *found.notes))
         examples = [t for t in service.templates if t.kind == kind]
         obs = _compared("log", signal, name, f"{name} {what}", "lines per minute", found, spec)
         example = f' Most common: "{clip(examples[0].example)}" (×{examples[0].count}).' if examples else ""
@@ -472,6 +521,7 @@ def _log_service(
         total = sum(service.matches)
         matched = [t for t in service.templates if t.kind == "match"]
         example = f' For example: "{clip(matched[0].example)}".' if matched else ""
+        notes = [*fell_silent, *gaps(heard, spec)]
         out.append(
             _claim(
                 "log",
@@ -481,7 +531,8 @@ def _log_service(
                 f'{total} of {lines} {name} lines match "{clip(result.query)}".{example}',
                 spec,
                 sample_size=lines,
-                data={"query": result.query, "values": service.matches},
+                partial=bool(notes),
+                data={"query": result.query, "values": service.matches, "notes": notes},
                 detail=result.query,
             )
         )
