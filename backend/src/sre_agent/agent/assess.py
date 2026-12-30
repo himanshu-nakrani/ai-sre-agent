@@ -17,7 +17,7 @@ from sre_agent.domain.ranking import SCORING_SOURCES, WEIGHTS, Candidate, rank, 
 from sre_agent.domain.report import Band, NextCheck
 from sre_agent.domain.steps import SOURCE_OF, TOOL_OF, Evidence
 from sre_agent.domain.windows import MARGINS, WindowSpec
-from sre_agent.evidence.words import clock, duration, signal_name
+from sre_agent.evidence.words import clock, duration, named, signal_name
 
 Doubt = Literal["nothing_deviates", "cause_or_victim", "unseen_suspect", "missing_source", "too_close"]
 
@@ -272,7 +272,7 @@ def _next_check(
     leader = contenders[0]
     name, callers = leader.service, leader.unreached_by
     if hosts := [_host(o.data["address"]) for o in beyond if o.data["address"]]:
-        return ask("search_logs", [name], f"What does {name} log about {hosts[0]}?", query=hosts[0])
+        return ask("search_logs", [name], f"What does {name} log about {named(hosts[0])}?", query=hosts[0])
     recorded = not any(o.source == "change" and o.data.get("coverage") == "not_recorded" for o in seen)
     if recorded and not linked:
         about = [name, *callers]

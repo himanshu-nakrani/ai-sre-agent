@@ -19,7 +19,7 @@ from sre_agent.domain.windows import (
     compare,
     gaps,
 )
-from sre_agent.evidence.words import clip, clock, duration, percent, quantity, relative, signal_name
+from sre_agent.evidence.words import clock, duration, named, percent, quantity, quoted, relative, signal_name
 from sre_agent.telemetry.records import UNITS
 from sre_agent.tools.results import (
     AddressUse,
@@ -250,7 +250,7 @@ def _addresses(path: CallPath, spec: WindowSpec) -> list[Observation]:
         return []
     wrong = [use for use in path.unknown_addresses if _leads_nowhere(use, path, spec)]
     shown = wrong or path.unknown_addresses
-    dialled = "; ".join(f"{use.address} ({_history(use, path, spec)})" for use in shown)
+    dialled = "; ".join(f"{named(use.address)} ({_history(use, path, spec)})" for use in shown)
     notes = list(gaps(path.calls, spec))
     return [
         _claim(
@@ -355,7 +355,7 @@ def _version(use: VersionUse, service: str) -> str:
         if use.judged
         else f"{use.requests} requests, and whether they failed was not recorded"
     )
-    return f"{use.version} from {clock(use.first)}: {said}"
+    return f"{named(use.version)} from {clock(use.first)}: {said}"
 
 
 def _own_errors(service: ServiceSpans, spec: WindowSpec, until: int | None) -> Observation:
@@ -447,16 +447,16 @@ def _untraced(service: UntracedService, spec: WindowSpec) -> Observation:
 
 def _route(route: RouteUse, spec: WindowSpec, until: int | None) -> Observation:
     """What users saw. It says that something is wrong, never where, so it is context."""
-    subject = f"{route.route} at {route.service}"
+    subject = f"{named(route.route)} at {route.service}"
     return _traffic("route", subject, "requests", route, {"route": route.route}, spec, until)
 
 
 def _outside(calls: OutsideCalls, spec: WindowSpec, until: int | None) -> Observation:
     """Calls that leave the inventory. What goes wrong there counts for the service that makes them."""
     where = (
-        f"{calls.address}, which is not in the inventory"
+        f"{named(calls.address)}, which is not in the inventory"
         if calls.address
-        else f"an unnamed peer ({calls.operation or 'unknown operation'})"
+        else f"an unnamed peer ({named(calls.operation) if calls.operation else 'unknown operation'})"
     )
     subject = f"{calls.service} calls to {where}"
     about = {"address": calls.address, "operation": calls.operation}
@@ -582,7 +582,7 @@ def _log_service(
         found = replace(found, notes=(*fell_silent, *found.notes))
         examples = [t for t in service.templates if t.kind == kind]
         obs = _compared("log", signal, name, f"{name} {what}", "lines per minute", found, spec)
-        example = f' Most common: "{clip(examples[0].example)}" (×{examples[0].count}).' if examples else ""
+        example = f" Most common: {quoted(examples[0].example)} (×{examples[0].count})." if examples else ""
         out.append(
             obs.model_copy(
                 update={
@@ -601,7 +601,7 @@ def _log_service(
     if service.matches is not None and result.query:
         total = sum(service.matches)
         matched = [t for t in service.templates if t.kind == "match"]
-        example = f' For example: "{clip(matched[0].example)}".' if matched else ""
+        example = f" For example: {quoted(matched[0].example)}." if matched else ""
         notes = [*fell_silent, *gaps(heard, spec)]
         out.append(
             _claim(
@@ -609,7 +609,7 @@ def _log_service(
                 "log_matches",
                 name,
                 "context",
-                f'{total} of {lines} {name} lines match "{clip(result.query)}".{example}',
+                f"{total} of {lines} {name} lines match {quoted(result.query)}.{example}",
                 spec,
                 sample_size=lines,
                 partial=bool(notes),
@@ -644,8 +644,8 @@ def _changes(result: ChangeList, spec: WindowSpec) -> list[Observation]:
             change.kind,
             change.service,
             "context",
-            f"{change.service} {change.kind}: {change.summary}, {relative(change.at, spec.onset)} the "
-            "alert. Timing alone is not evidence that it is the cause.",
+            f"{change.service} {change.kind}: {quoted(change.summary)}, {relative(change.at, spec.onset)} "
+            "the alert. Timing alone is not evidence that it is the cause.",
             spec,
             first=change.at,
             sample_size=1,
@@ -789,8 +789,8 @@ def _error_rate(
     summary = obs.summary
     if found.verdict == "deviating" and (cause := _cause(failures, judged, found.first, spec)):
         extra["failure_kind"] = cause.kind
-        kind = f"{cause.kind}, code {cause.code}" if cause.code else cause.kind
-        said = f'"{clip(cause.message)}" ({kind})' if cause.message else f"{kind}, without a message"
+        kind = f"{cause.kind}, code {named(cause.code)}" if cause.code else cause.kind
+        said = f"{quoted(cause.message)} ({kind})" if cause.message else f"{kind}, without a message"
         summary += f" Behind the rise: {said}."
     return obs.model_copy(
         update={"summary": summary, "data": _data(found, "fraction of calls", rates, **extra)}

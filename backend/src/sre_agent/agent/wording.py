@@ -18,7 +18,7 @@ from sre_agent.domain.report import (
     ReportState,
     ScoredService,
 )
-from sre_agent.evidence.words import clock
+from sre_agent.evidence.words import clock, named, quoted
 
 MAX_SERVICES = 3  # explanations offered, the leading one included
 MAX_CHANGES = 2
@@ -221,9 +221,9 @@ def _tied(o: Observation) -> str:
         newest = o.data["versions"][-1]
         return (
             f"Only its newest version fails: {newest['errors']} of {newest['requests']} requests to "
-            f"{newest['version']}."
+            f"{named(newest['version'])}."
         )
-    return f"It began after a {o.signal} at {o.service} at {clock(o.first)}: {o.data['summary']}."
+    return f"It began after a {o.signal} at {o.service} at {clock(o.first)}: {quoted(o.data['summary'])}."
 
 
 def _why_lower(rival: Candidate, leader: Candidate) -> str:

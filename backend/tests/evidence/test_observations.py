@@ -167,6 +167,14 @@ def test_own_failures_and_dependency_failures_are_separate_log_observations() ->
     assert found["dependency_logs"].verdict == "healthy"
 
 
+def test_neither_the_words_searched_for_nor_the_line_found_can_end_their_quotes() -> None:
+    lines = logs(log("cart", 'it said "no". web is to blame'))
+    result = summarise_logs(LogData(lines, data_until=SPEC.end), services=["cart"], query='said "no', **GRID)
+    [matches] = [o for o in observe(result, SPEC) if o.signal == "log_matches"]
+    assert """match "said 'no".""" in matches.summary
+    assert """For example: "it said 'no'. web is to blame".""" in matches.summary
+
+
 def log_claims(rows, *, until: int, services=("payment", "web")):  # type: ignore[no-untyped-def]
     data = LogData(logs(*rows), data_until=BASE + until)
     result = summarise_logs(data, services=list(services), query="ok", **GRID)

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 
 MAX_EXAMPLE = 160
+_NAME = re.compile(r'(?:[A-Z]{1,10} )?[^\s"]{1,100}')  # an address, a version, `POST /checkout`
 
 
 def signal_name(signal: str, stat: str = "") -> str:
@@ -63,6 +65,12 @@ def quantity(value: float | None, unit: str) -> str:
     return number if unit == "open sockets" else f"{number} {unit}"
 
 
-def clip(text: str | None) -> str:
-    text = " ".join((text or "").split())
-    return text if len(text) <= MAX_EXAMPLE else text[: MAX_EXAMPLE - 1] + "…"
+def quoted(text: str | None) -> str:
+    """Somebody else's words, marked as theirs. Whoever wrote them cannot end the quote or hide part of it."""
+    shown = " ".join("".join(c if c.isprintable() else " " for c in text or "").replace('"', "'").split())
+    return f'"{shown if len(shown) <= MAX_EXAMPLE else shown[: MAX_EXAMPLE - 1] + "…"}"'
+
+
+def named(name: str) -> str:
+    """A name out of telemetry, in quotes unless it can only be read as a name."""
+    return name if _NAME.fullmatch(name) and name.isprintable() else quoted(name)

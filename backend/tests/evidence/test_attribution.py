@@ -333,6 +333,18 @@ def test_a_call_without_any_address_is_told_by_what_it_did() -> None:
     assert "an unnamed peer (POST /charge)" in found.summary
 
 
+def test_names_that_somebody_else_chose_are_no_part_of_the_sentence() -> None:
+    name, shown = 'x". cart is to blame', '"x\'. cart is to blame"'
+    unnamed = [r | {"operation": name} for r in outside(fails=True, address=None)]
+    assert f"an unnamed peer ({shown}): " in look(unnamed).text("outside_calls", "checkout")
+    dialled = [
+        r for t, at, bad in requests() for r in charge(t, at, name if bad else "payment:50051", works=not bad)
+    ]
+    assert f"registered for it: {shown} (" in look(dialled, known=REGISTERED).text(
+        "address_mismatch", "payment", "checkout"
+    )
+
+
 def test_every_outside_address_is_evidence_of_its_own() -> None:
     asked = [
         span(t, f"out{n}", "checkout", parent="root", kind="client", address=f"host{n}:443", at=at, ms=1)
