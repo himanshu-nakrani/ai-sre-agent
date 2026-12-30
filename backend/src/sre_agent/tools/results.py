@@ -49,6 +49,7 @@ class Failure(_Model):
     code: str | None
     message: str | None
     count: int
+    per_bucket: Counts
     first: int
     last: int
 
@@ -63,13 +64,15 @@ class AddressUse(_Model):
 class CallPath(_Model):
     caller: str
     callee: str
-    callee_traced: bool  # False: this service never emits server spans, so their absence means nothing
+    callee_traced: bool  # False: none of these calls has a server span, so the absence of one means nothing
     calls: Counts
-    errors: Counts  # errors that started on this edge
-    passed_up: Counts  # errors the callee returned
+    judged: Counts  # calls that recorded whether they failed
+    errors: Counts  # failures that started on this edge
+    passed_up: Counts  # failures that the callee returned, or caused by answering too late
     unmatched: Counts  # calls with no server span
-    latency_p95_ms: Values
-    gap_p95_ms: Values  # client time minus server time
+    latency_p95_ms: Values  # how long the caller waited
+    unmatched_p95_ms: Values  # the same for calls with no server span
+    gap_p95_ms: Values  # client time minus server time, for the same calls
     gap_samples: Counts
     failures: list[Failure]
     unknown_addresses: list[AddressUse]
@@ -78,7 +81,8 @@ class CallPath(_Model):
 class VersionUse(_Model):
     version: str
     requests: int
-    errors: int
+    judged: int  # requests that recorded whether they failed
+    errors: int  # of those, the ones that failed inside this service
     first: int
     last: int
 
@@ -86,17 +90,30 @@ class VersionUse(_Model):
 class ServiceSpans(_Model):
     service: str
     requests: Counts
+    judged: Counts  # requests that recorded whether they failed
     own_errors: Counts  # errors with no failing downstream call to explain them
+    unlinked_failures: Counts  # failed calls that lost their parent span: each may explain one more error
     own_p95_ms: Values  # server time minus time waiting on downstream calls
-    own_time_known: bool  # False when some calls lost their parent span
+    own_time_known: bool  # False when too many calls lost their parent span
+    calls_made: int
+    calls_unlinked: int
     failures: list[Failure]
     versions: list[VersionUse]
+
+
+class UntracedService(_Model):
+    """A service that was asked about, and whose own work no trace shows."""
+
+    service: str
+    spans: int  # what it did record, none of it a request that it handled
+    calls: int  # calls to it, recorded by its callers
 
 
 class RouteUse(_Model):
     service: str
     route: str
     requests: Counts
+    judged: Counts  # requests that recorded whether they failed
     errors: Counts
     latency_p95_ms: Values
 
@@ -129,6 +146,7 @@ class TraceSample(ToolResult):
     sampled: bool
     paths: list[CallPath]
     services: list[ServiceSpans]
+    untraced: list[UntracedService]
     routes: list[RouteUse]
     exemplars: list[Exemplar]
 

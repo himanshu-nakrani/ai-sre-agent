@@ -45,6 +45,9 @@ There is no "is this an eval" branch anywhere (§5.4), and nothing outside `eval
 | deploys and config changes | nothing | `list_changes` answers `coverage: not_recorded`, which is neither a failure nor "no changes" |
 | error rate for every service | `_error` columns only where errors were seen | an absent column is missing data, never zero |
 | span kind and peer | parentage and RPC names | both are derived once, in the export |
+| a status on every span | none on the frontend's server spans | whether it fails by itself is unknown, and said to be |
+| calls tied to their request | no parent for any call from checkoutservice to currencyservice | checkoutservice's own processing time is withheld, and said to be |
+| spans from every service | none from adservice, cartservice, shippingservice and redis | they are judged by their callers' spans, metrics and logs |
 
 Archive files that could reveal the answer (`inject_time.txt`, `cluster_info.json`, `metrics_postprocess.log`,
 `pod-node-*.csv`, directory names) never enter the blind export.
@@ -141,6 +144,31 @@ deviates after the change, or errors carry only the new version (SRE-02 AC4).
 | `application_error` | its requests, its calls or its log lines report errors |
 | `latency` | only time left the baseline. A call that ran out of time belongs here |
 
+### 4.1 Where an error or a delay is counted
+A ranking is as good as the blame for each single failure, so spans are read by fixed rules. Each one has a test in
+`backend/tests/evidence/test_attribution.py`.
+
+| What was seen | Where it counts |
+|---|---|
+| a failed call whose server span failed as well | the callee returned it: it began there or further down |
+| a failed call whose callee was still busy when the caller gave up | the same, because the answer came too late. Either the code says that time ran out and the callee took at least 90% of the wait, or there is no code and it took longer than the wait |
+| any other failed call | the edge between the two |
+| a failed request that made a failed call to a named service | not inside this service, provided that requests mostly fail along with that call, or at least twice as often as when it works. Otherwise the call is retried or ignored, and explains nothing |
+| any other failed request | inside the service. A failed call to something without a name, such as its own database, belongs here |
+| a failed request, while failed calls lost their parent span | inside the service only if there are clearly more failed requests than such calls |
+| a request or a call without a recorded status | nowhere. It is neither a success nor a failure, and rates leave it out |
+| the time a call takes beyond its server span | the edge |
+| the time inside the server span | the callee or further down. What its caller sees of it is context |
+| the time of a call that has no server span | the edge, once such calls became more common or nothing else can be measured. A callee that hangs never finishes its span |
+| a call that goes on after the answer was sent | only the time before the answer is waiting |
+
+The failure behind a rise is the one that grew most beyond its usual share of the calls. It need not be the most common
+one: declined cards are always there.
+
+A look at one service makes the same claims as a look at all of them. Only the services asked about are reported, with
+the calls that touch them. Whatever else those traces contain is a selection of somebody's traffic, and no rate of it
+would be right.
+
 ## 5. What a report may claim (SRE-02, SRE-03)
 
 `agent/assess.py` decides all of this in code. A model may word the result. It cannot change it.
@@ -196,13 +224,14 @@ change is listed as an alternative with nothing but its timing against it.
 
 ### 5.5 `partial` and `warnings`
 `state` is `partial` when the *investigation* was cut short: out of time, model failure, repeated crashes. Gaps in the
-*data* are `warnings`.
+*data* are `warnings`. These also name every comparison that could not be judged. Leaving it out would read as healthy.
 
 ## 6. Missing spans are never proof (§3.2)
 
 `connectivity` needs positive client-side evidence: a connection-class error on the client span, or a dialled address
 that is not one of the callee's known addresses. Calls with no matching server span are reported as inconclusive, along
-with how often they matched in the baseline.
+with how often they matched in the baseline. If such calls also take longer than calls used to, that wait is evidence.
+It speaks of a slow callee, not of an unreachable one.
 
 ## 7. Names
 

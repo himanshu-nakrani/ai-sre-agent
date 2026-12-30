@@ -28,6 +28,7 @@ from sre_agent.tools.results import (
     RouteUse,
     ServiceSpans,
     TraceSample,
+    UntracedService,
     VersionUse,
 )
 
@@ -40,10 +41,13 @@ MAX_TEXT = 300
 MAX_INTERNAL_DEPTH = 12
 ORPHAN_TOLERANCE = 0.01  # a few calls lose their parent at the edge of any window
 MIN_ROUTE_SHARE = 0.005
+LATE = 0.9  # a callee still busy after this much of its caller's patience is why the call ran out of time
+MOSTLY = 0.5
 
 _NOISE = r"(?i)grpc\.health\.v1|opentelemetry\.proto\.collector|/_?healthz?\b|/readyz?\b|/livez\b"
 _CONNECTION_CODES = {"14", "UNAVAILABLE", "502", "503"}
 _TIMEOUT_CODES = {"4", "DEADLINE_EXCEEDED", "504"}
+_GAVE_UP = _TIMEOUT_CODES | {"1", "CANCELLED", "408", "499"}
 _CONNECTION = re.compile(
     r"(?i)connection (refused|reset|closed|error)|no such host|dial tcp|error while dialing|unreachable|"
     r"econnrefused|enotfound|name resolution|name or service not known|no healthy upstream|failed to connect"
@@ -171,19 +175,30 @@ def summarise_metrics(
 
 
 def summarise_spans(
-    data: SpanData, *, known_addresses: Mapping[str, Sequence[str]], start: int, end: int, step: int
+    data: SpanData,
+    *,
+    services: Sequence[str],
+    known_addresses: Mapping[str, Sequence[str]],
+    start: int,
+    end: int,
+    step: int,
 ) -> TraceSample:
-    buckets = (end - start) // step
-    frame = data.frame.filter(
-        pl.col("start_us").is_between(start * US, end * US, closed="left")
-        & ~pl.col("operation").fill_null("").str.contains(_NOISE)
-    ).with_columns(_bucket("start_us", start, step, US), (pl.col("start_us") // US).alias("at"))
+    """What the traces through some services say about those services and the calls from and to them.
 
+    Anybody else in these traces is left out: what is here of their traffic is not a fair selection of it.
+    """
+    buckets = (end - start) // step
+    frame = (
+        data.frame.filter(
+            pl.col("start_us").is_between(start * US, end * US, closed="left")
+            & ~pl.col("operation").fill_null("").str.contains(_NOISE)
+        )
+        .unique(subset=["trace_id", "span_id"], keep="first", maintain_order=True)
+        .with_columns(_bucket("start_us", start, step, US), (pl.col("start_us") // US).alias("at"))
+    )
+    asked = pl.col("service").is_in(list(services))
     servers = frame.filter(pl.col("kind") == "server")
     owned = _with_owner(frame)
-    calls = _calls(owned, servers)
-    handled = _handled(servers, owned)
-    traced = set(servers["service"].unique())
 
     return TraceSample(
         start=start,
@@ -193,9 +208,14 @@ def summarise_spans(
         traces=frame["trace_id"].n_unique(),
         spans=frame.height,
         sampled=data.sampled,
-        paths=_paths(calls, traced, known_addresses, buckets),
-        services=_services(handled, owned, buckets),
-        routes=_routes(servers, frame, buckets),
+        paths=_paths(
+            _calls(owned, servers).filter(asked | pl.col("peer_service").is_in(list(services))),
+            known_addresses,
+            buckets,
+        ),
+        services=_services(_handled(servers, owned).filter(asked), owned.filter(asked), buckets),
+        untraced=_untraced(frame, services),
+        routes=_routes(servers.filter(asked), frame, buckets),
         exemplars=_exemplars(frame),
     )
 
@@ -224,38 +244,67 @@ def _with_owner(frame: pl.DataFrame) -> pl.DataFrame:
 
 
 def _calls(owned: pl.DataFrame, servers: pl.DataFrame) -> pl.DataFrame:
-    """One row per outgoing call, joined to the server span that answered it."""
+    """One row per outgoing call, joined to the server span that answered it.
+
+    A status that nobody recorded stays null all the way: it is neither a failure nor a success.
+    """
     answers = servers.group_by("trace_id", pl.col("parent_id").alias("span_id")).agg(
         pl.col("duration_us").max().alias("served_us"), pl.col("error").any().alias("served_error")
     )
-    failed = pl.col("error").fill_null(False)
-    passed_up = failed & pl.col("served_error").fill_null(False)
+    code, waited, served = pl.col("status_code"), pl.col("duration_us"), pl.col("served_us")
+    # A deadline that was passed on stops the callee a little earlier than its caller. Where no code says that
+    # time ran out, a callee that was at it for longer than its caller waited says the same.
+    too_late = (code.is_in(_GAVE_UP) & (served >= LATE * waited)) | (code.is_null() & (served >= waited))
+    passed_up = pl.col("error") & (pl.col("served_error") | too_late).fill_null(False)
     return (
         owned.filter((pl.col("kind") == "client") & pl.col("peer_service").is_not_null())
         .join(answers, on=["trace_id", "span_id"], how="left")
         .with_columns(
-            (pl.col("duration_us") - pl.col("served_us")).clip(0).alias("gap_us"),
+            (waited - served).clip(0).alias("gap_us"),
             passed_up.alias("passed_up"),
-            (failed & ~passed_up).alias("started_here"),
+            (pl.col("error") & ~passed_up).alias("started_here"),
         )
     )
 
 
 def _handled(servers: pl.DataFrame, owned: pl.DataFrame) -> pl.DataFrame:
     """One row per served request, with its own time and whether its error started in this service."""
+    requests = servers.select(
+        "trace_id",
+        pl.col("span_id").alias("owner"),
+        pl.col("start_us").alias("began_us"),
+        (pl.col("start_us") + pl.col("duration_us")).alias("answered_us"),
+        pl.col("error").alias("request_failed"),
+    )
+    failed = pl.col("error").fill_null(False)
+    # Some calls fail and nothing comes of it: they are retried, or nobody needs the answer. A failed call is
+    # the reason for a failed request only if it names somebody else, and if requests mostly fail along with
+    # it, or at least far more often than when the same call works.
+    same = ("service", "peer_service", "operation")
+    with_it = pl.col("request_failed").filter(pl.col("error")).mean().over(same)
+    without = pl.col("request_failed").filter(~pl.col("error")).mean().over(same)
+    matters = ((with_it >= MOSTLY) | (with_it >= 2 * without)).fill_null(False)
+    excuse = failed & pl.col("peer_service").is_not_null() & matters
     waits = (
         owned.filter((pl.col("kind") == "client") & pl.col("owner").is_not_null())
-        .sort("trace_id", "owner", "start_us")
-        .with_columns((pl.col("start_us") + pl.col("duration_us")).alias("end_us"))
-        .with_columns(pl.col("end_us").cum_max().shift(1).over("trace_id", "owner").alias("covered_to"))
+        .join(requests, on=["trace_id", "owner"], how="inner")
         .with_columns(
-            (pl.col("end_us") - pl.max_horizontal("start_us", "covered_to")).clip(0).alias("waited_us")
+            excuse.alias("excuse"),
+            # Nobody waits for what goes on after the answer.
+            pl.max_horizontal("start_us", "began_us").alias("from_us"),
+            pl.min_horizontal(pl.col("start_us") + pl.col("duration_us"), "answered_us").alias("to_us"),
+        )
+        .sort("trace_id", "owner", "from_us")
+        .with_columns(pl.col("to_us").cum_max().shift(1).over("trace_id", "owner").alias("covered_to"))
+        .with_columns(
+            (pl.col("to_us") - pl.max_horizontal("from_us", "covered_to")).clip(0).alias("waited_us")
         )
         .group_by("trace_id", pl.col("owner").alias("span_id"))
-        .agg(pl.col("waited_us").sum(), pl.col("error").fill_null(False).any().alias("call_failed"))
+        .agg(pl.col("waited_us").sum(), pl.col("excuse").any())
     )
+    inside = (pl.col("kind") == "internal") | pl.col("peer_service").is_null()
     inner = (
-        owned.filter((pl.col("kind") == "internal") & pl.col("error").fill_null(False))
+        owned.filter(inside & failed)
         .group_by("trace_id", pl.col("owner").alias("span_id"))
         .agg(pl.col("status_message").drop_nulls().first().alias("inner_message"))
     )
@@ -264,23 +313,22 @@ def _handled(servers: pl.DataFrame, owned: pl.DataFrame) -> pl.DataFrame:
         .join(inner, on=["trace_id", "span_id"], how="left")
         .with_columns(
             (pl.col("duration_us") - pl.col("waited_us").fill_null(0)).clip(0).alias("own_us"),
-            (pl.col("error").fill_null(False) & ~pl.col("call_failed").fill_null(False)).alias(
-                "started_here"
-            ),
+            (pl.col("error") & ~pl.col("excuse").fill_null(False)).alias("started_here"),
             pl.coalesce("status_message", "inner_message").alias("status_message"),
         )
     )
 
 
-def _paths(
-    calls: pl.DataFrame, traced: set[str], known: Mapping[str, Sequence[str]], buckets: int
-) -> list[CallPath]:
+def _paths(calls: pl.DataFrame, known: Mapping[str, Sequence[str]], buckets: int) -> list[CallPath]:
+    alone = pl.col("served_us").is_null()
     grouped = calls.group_by("service", "peer_service", "bucket").agg(
         pl.len().alias("calls"),
+        pl.col("error").count().alias("judged"),
         pl.col("started_here").sum().alias("errors"),
         pl.col("passed_up").sum(),
-        pl.col("served_us").is_null().sum().alias("unmatched"),
+        alone.sum().alias("unmatched"),
         _p95(pl.col("duration_us")).alias("latency"),
+        _p95(pl.col("duration_us").filter(alone)).alias("alone"),
         _p95(pl.col("gap_us")).alias("gap"),
         pl.col("gap_us").count().alias("gap_n"),
     )
@@ -288,20 +336,22 @@ def _paths(
     for row in grouped.iter_rows(named=True):
         edges.setdefault((row["service"], row["peer_service"]), []).append(row)
 
-    failures = _failures(calls, ["service", "peer_service"])
+    failures = _failures(calls, ["service", "peer_service"], buckets)
     strangers = _unknown_addresses(calls, known)
     return [
         CallPath(
             caller=caller,
             callee=callee,
-            callee_traced=callee in traced,
-            calls=_spread(((r["bucket"], r["calls"]) for r in rows), buckets, 0),
-            errors=_spread(((r["bucket"], r["errors"]) for r in rows), buckets, 0),
-            passed_up=_spread(((r["bucket"], r["passed_up"]) for r in rows), buckets, 0),
-            unmatched=_spread(((r["bucket"], r["unmatched"]) for r in rows), buckets, 0),
-            latency_p95_ms=_spread(((r["bucket"], _ms(r["latency"])) for r in rows), buckets, None),
-            gap_p95_ms=_spread(((r["bucket"], _ms(r["gap"])) for r in rows), buckets, None),
-            gap_samples=_spread(((r["bucket"], r["gap_n"]) for r in rows), buckets, 0),
+            callee_traced=any(r["gap_n"] for r in rows),
+            calls=_counts(rows, "calls", buckets),
+            judged=_counts(rows, "judged", buckets),
+            errors=_counts(rows, "errors", buckets),
+            passed_up=_counts(rows, "passed_up", buckets),
+            unmatched=_counts(rows, "unmatched", buckets),
+            latency_p95_ms=_times(rows, "latency", buckets),
+            unmatched_p95_ms=_times(rows, "alone", buckets),
+            gap_p95_ms=_times(rows, "gap", buckets),
+            gap_samples=_counts(rows, "gap_n", buckets),
             failures=failures.get((caller, callee), []),
             unknown_addresses=strangers.get((caller, callee), []),
         )
@@ -310,15 +360,24 @@ def _paths(
 
 
 def _services(handled: pl.DataFrame, owned: pl.DataFrame, buckets: int) -> list[ServiceSpans]:
-    orphans = {
+    made = owned.filter(pl.col("kind") == "client")
+    alone = pl.col("owner").is_null()
+    linked = {
         service: (lost, total)
-        for service, lost, total in owned.filter(pl.col("kind") == "client")
-        .group_by("service")
-        .agg(pl.col("owner").is_null().sum().alias("lost"), pl.len().alias("total"))
+        for service, lost, total in made.group_by("service")
+        .agg(alone.sum().alias("lost"), pl.len().alias("total"))
         .iter_rows()
     }
+    strays: dict[str, list[dict[str, Any]]] = {}
+    lost_failures = made.filter(
+        alone & pl.col("error").fill_null(False) & pl.col("peer_service").is_not_null()
+    )
+    for row in lost_failures.group_by("service", "bucket").agg(pl.len().alias("n")).iter_rows(named=True):
+        strays.setdefault(row["service"], []).append(row)
+
     grouped = handled.group_by("service", "bucket").agg(
         pl.len().alias("requests"),
+        pl.col("error").count().alias("judged"),
         pl.col("started_here").sum().alias("errors"),
         _p95(pl.col("own_us")).alias("own"),
     )
@@ -332,6 +391,7 @@ def _services(handled: pl.DataFrame, owned: pl.DataFrame, buckets: int) -> list[
         .group_by("service", "version")
         .agg(
             pl.len().alias("requests"),
+            pl.col("error").count().alias("judged"),
             pl.col("started_here").sum().alias("errors"),
             pl.col("at").min().alias("first"),
             pl.col("at").max().alias("last"),
@@ -341,19 +401,22 @@ def _services(handled: pl.DataFrame, owned: pl.DataFrame, buckets: int) -> list[
     ):
         versions.setdefault(row.pop("service"), []).append(VersionUse(**row))
 
-    failures = _failures(handled, ["service"])
+    failures = _failures(handled, ["service"], buckets)
     out: list[ServiceSpans] = []
     for service, rows in sorted(rows_by.items()):
-        lost, total = orphans.get(service, (0, 0))
+        lost, total = linked.get(service, (0, 0))
         known = lost <= ORPHAN_TOLERANCE * total
-        own = _spread(((r["bucket"], _ms(r["own"])) for r in rows), buckets, None)
         out.append(
             ServiceSpans(
                 service=service,
-                requests=_spread(((r["bucket"], r["requests"]) for r in rows), buckets, 0),
-                own_errors=_spread(((r["bucket"], r["errors"]) for r in rows), buckets, 0),
-                own_p95_ms=own if known else [None] * buckets,
+                requests=_counts(rows, "requests", buckets),
+                judged=_counts(rows, "judged", buckets),
+                own_errors=_counts(rows, "errors", buckets),
+                unlinked_failures=_counts(strays.get(service, []), "n", buckets),
+                own_p95_ms=_times(rows, "own", buckets) if known else [None] * buckets,
                 own_time_known=known,
+                calls_made=total,
+                calls_unlinked=lost,
                 failures=failures.get((service,), []),
                 versions=versions.get(service, [])[-TOP:],
             )
@@ -361,14 +424,39 @@ def _services(handled: pl.DataFrame, owned: pl.DataFrame, buckets: int) -> list[
     return out
 
 
-def _failures(rows: pl.DataFrame, keys: list[str]) -> dict[tuple[str, ...], list[Failure]]:
-    """The most common failures that started at each key, with ids and numbers masked for grouping."""
+def _untraced(frame: pl.DataFrame, services: Sequence[str]) -> list[UntracedService]:
+    """Services whose own work these traces do not show, with what is known of them instead."""
+    traced = set(frame.filter(pl.col("kind") == "server")["service"].unique())
+    return [
+        UntracedService(
+            service=service,
+            spans=frame.filter(pl.col("service") == service).height,
+            calls=frame.filter((pl.col("kind") == "client") & (pl.col("peer_service") == service)).height,
+        )
+        for service in services
+        if service not in traced
+    ]
+
+
+def _counts(rows: Iterable[Mapping[str, Any]], column: str, buckets: int) -> list[int]:
+    return _spread(((r["bucket"], r[column]) for r in rows), buckets, 0)
+
+
+def _times(rows: Iterable[Mapping[str, Any]], column: str, buckets: int) -> list[float | None]:
+    return _spread(((r["bucket"], _ms(r[column])) for r in rows), buckets, None)
+
+
+def _failures(rows: pl.DataFrame, keys: list[str], buckets: int) -> dict[tuple[str, ...], list[Failure]]:
+    """The failures that started at each key, with ids and numbers masked for grouping.
+
+    Kept are the most common ones and those with the worst minute: what broke a moment ago is not yet common.
+    """
     seen: dict[tuple[str, ...], dict[tuple[str | None, str | None], dict[str, Any]]] = {}
     grouped = (
         rows.filter(pl.col("started_here"))
-        .group_by(*keys, "status_code", "status_message")
+        .group_by(*keys, "status_code", "status_message", "bucket")
         .agg(pl.len().alias("count"), pl.col("at").min().alias("first"), pl.col("at").max().alias("last"))
-        .sort(*keys, "first", "status_message", nulls_last=True)
+        .sort(*keys, "first", "status_code", "status_message", nulls_last=True)
     )
     for row in grouped.iter_rows(named=True):
         message = row["status_message"]
@@ -380,17 +468,21 @@ def _failures(rows: pl.DataFrame, keys: list[str]) -> dict[tuple[str, ...], list
                 "code": row["status_code"],
                 "message": message[:MAX_TEXT] if message else None,
                 "count": 0,
+                "per_bucket": [0] * buckets,
                 "first": row["first"],
                 "last": row["last"],
             },
         )
         slot["count"] += row["count"]
+        slot["per_bucket"][row["bucket"]] += row["count"]
         slot["first"] = min(slot["first"], row["first"])
         slot["last"] = max(slot["last"], row["last"])
-    return {
-        key: [Failure(**f) for f in sorted(group.values(), key=lambda f: -f["count"])[:TOP]]
-        for key, group in seen.items()
-    }
+    out: dict[tuple[str, ...], list[Failure]] = {}
+    for key, group in seen.items():
+        common = sorted(group.values(), key=lambda f: -f["count"])
+        worst = sorted(common, key=lambda f: -max(f["per_bucket"]))[:TOP]
+        out[key] = [Failure(**f) for i, f in enumerate(common) if i < TOP or f in worst]
+    return out
 
 
 def _unknown_addresses(
@@ -414,20 +506,29 @@ def _unknown_addresses(
 
 
 def _routes(servers: pl.DataFrame, frame: pl.DataFrame, buckets: int) -> list[RouteUse]:
-    """Requests that entered the system from outside: server spans whose parent we never saw."""
-    known = frame.select("trace_id", pl.col("span_id").alias("parent_id"))
-    entries = servers.join(known, on=["trace_id", "parent_id"], how="anti").with_columns(
-        pl.coalesce("route", "operation").fill_null("unknown").alias("route")
+    """Requests that entered the system from outside: server spans whose parent we never saw.
+
+    A call between two services looks the same when its client span was lost, so most requests of a route have
+    to have come from nowhere.
+    """
+    seen = frame.select("trace_id", pl.col("span_id").alias("parent_id"), pl.lit(True).alias("from_inside"))
+    named = servers.join(seen, on=["trace_id", "parent_id"], how="left").with_columns(
+        pl.coalesce("route", "operation").fill_null("unknown").alias("route"),
+        pl.col("from_inside").fill_null(False),
     )
+    entries = named.filter(~pl.col("from_inside"))
+    size = pl.col("len")
     volume = (
-        entries.group_by("service", "route")
-        .len()
+        named.group_by("service", "route")
+        .agg((~pl.col("from_inside")).sum().alias("len"), pl.col("from_inside").mean().alias("inside"))
+        .filter((size > 0) & (pl.col("inside") <= MOSTLY))
+        .filter(size >= MIN_ROUTE_SHARE * size.sum().over("service"))
         .sort("len", "service", "route", descending=[True, False, False])
     )
-    keep = volume.filter(pl.col("len") >= MIN_ROUTE_SHARE * entries.height).head(MAX_ROUTES)
     grouped = entries.group_by("service", "route", "bucket").agg(
         pl.len().alias("requests"),
-        pl.col("error").fill_null(False).sum().alias("errors"),
+        pl.col("error").count().alias("judged"),
+        pl.col("error").sum().alias("errors"),
         _p95(pl.col("duration_us")).alias("latency"),
     )
     rows_by: dict[tuple[str, str], list[dict[str, Any]]] = {}
@@ -437,13 +538,12 @@ def _routes(servers: pl.DataFrame, frame: pl.DataFrame, buckets: int) -> list[Ro
         RouteUse(
             service=service,
             route=route,
-            requests=_spread(((r["bucket"], r["requests"]) for r in rows_by[service, route]), buckets, 0),
-            errors=_spread(((r["bucket"], r["errors"]) for r in rows_by[service, route]), buckets, 0),
-            latency_p95_ms=_spread(
-                ((r["bucket"], _ms(r["latency"])) for r in rows_by[service, route]), buckets, None
-            ),
+            requests=_counts(rows_by[service, route], "requests", buckets),
+            judged=_counts(rows_by[service, route], "judged", buckets),
+            errors=_counts(rows_by[service, route], "errors", buckets),
+            latency_p95_ms=_times(rows_by[service, route], "latency", buckets),
         )
-        for service, route, _ in keep.iter_rows()
+        for service, route in volume.head(MAX_ROUTES).select("service", "route").iter_rows()
     ]
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
+from dataclasses import replace
 from hashlib import sha256
 from typing import Any
 
@@ -22,6 +23,8 @@ from sre_agent.tools.results import (
     ServiceSpans,
     ToolResult,
     TraceSample,
+    UntracedService,
+    VersionUse,
 )
 
 MIN_CALLS = 10  # below this many calls in a bucket, a rate or a p95 says nothing
@@ -111,6 +114,7 @@ def _traces(result: TraceSample, spec: WindowSpec) -> list[Observation]:
         out += _path(path, spec, result.data_until)
     for service in result.services:
         out += _service(service, spec, result.data_until)
+    out += [_untraced(service, spec) for service in result.untraced]
     out += [_route(route, spec, result.data_until) for route in result.routes]
     if result.sampled:
         note = "the trace source returned a sample, not every trace"
@@ -124,42 +128,23 @@ def _traces(result: TraceSample, spec: WindowSpec) -> list[Observation]:
 
 
 def _path(path: CallPath, spec: WindowSpec, until: int | None) -> list[Observation]:
-    edge = f"{path.caller} → {path.callee}"
+    """A call can fail or take long on its way, or because of what the callee does with it."""
+    failing, rates = _failing(path.errors, path.judged, path.calls, "calls", spec, until)
     out = [
         _error_rate(
             "call_errors",
             path.callee,
-            path.caller,
-            f"{edge} calls failing on this edge",
-            path.errors,
-            path.calls,
+            f"{path.caller} → {path.callee} calls failing on this edge",
+            failing,
+            rates,
             path.failures,
+            path.judged,
             spec,
-            until,
+            peer=path.caller,
         )
     ]
-
-    if path.callee_traced:
-        values, samples, what = path.gap_p95_ms, path.gap_samples, "time between caller and callee, p95"
-    else:
-        values, samples, what = path.latency_p95_ms, path.calls, "call time, p95"
-    found = compare(values, samples, spec, MARGINS["latency"], min_samples=MIN_CALLS, until=until)
-    out.append(
-        _compared(
-            "trace", "call_latency", path.callee, f"{edge} {what}", "ms", found, spec, peer=path.caller
-        ).model_copy(
-            update={"data": _data(found, "ms", values, measures="gap" if path.callee_traced else "call")}
-        )
-    )
-
-    returned = compare(
-        _rates(path.passed_up, path.calls),
-        path.calls,
-        spec,
-        MARGINS["error_rate"],
-        min_samples=MIN_CALLS,
-        until=until,
-    )
+    out += _call_time(path, spec, until)
+    returned, rates = _failing(path.passed_up, path.judged, path.calls, "calls", spec, until)
     if returned.verdict == "deviating":
         out.append(
             _claim(
@@ -167,19 +152,73 @@ def _path(path: CallPath, spec: WindowSpec, until: int | None) -> list[Observati
                 "returned_errors",
                 path.callee,
                 "context",
-                f"{path.callee} returned errors on {percent(returned.incident)} of calls from "
-                f"{path.caller}. They began in {path.callee} or further down, not on this edge.",
+                f"{path.callee} returned errors or answered too late on {percent(returned.incident)} of "
+                f"calls from {path.caller}. That began in {path.callee} or further down, not on this edge.",
                 spec,
                 peer=path.caller,
                 first=returned.first,
                 last=returned.last,
                 sample_size=returned.samples,
-                data=_data(returned, "fraction of calls", _rates(path.passed_up, path.calls)),
+                partial=returned.partial,
+                data=_data(returned, "fraction of calls", rates),
             )
         )
     out += _addresses(path, spec)
     out += _unmatched(path, spec)
     return out
+
+
+def _call_time(path: CallPath, spec: WindowSpec, until: int | None) -> list[Observation]:
+    """The time a call spends on its way, or all of its time where no server span tells the two apart."""
+    way = _slow(path.gap_p95_ms, path.gap_samples, spec, until)
+    alone = [*path.latency_p95_ms[: spec.baseline], *path.unmatched_p95_ms[spec.baseline :]]
+    calls = [*path.calls[: spec.baseline], *path.unmatched[spec.baseline :]]
+    unanswered = _slow(alone, calls, spec, until)
+
+    edge = f"{path.caller} → {path.callee}"
+    if not _judged_by_all_of_it(path, way, unanswered, spec):
+        subject, found, values, measures = f"{edge} time between caller and callee, p95", way, None, "gap"
+    else:
+        subject, found, values, measures = f"{edge} call time, p95", unanswered, alone, "call"
+    claim = _compared("trace", "call_latency", path.callee, subject, "ms", found, spec, peer=path.caller)
+    if measures == "call" and path.callee_traced:
+        what = f" Counted since the alert are calls with no {path.callee} server span, so nothing shows what "
+        claim = claim.model_copy(update={"summary": f"{claim.summary}{what}{path.callee} did with them."})
+    data = _data(found, "ms", path.gap_p95_ms if values is None else values, measures=measures)
+    out = [claim.model_copy(update={"data": data})]
+
+    waited = _slow(path.latency_p95_ms, path.calls, spec, until)
+    if measures == "gap" and found.verdict == "healthy" and waited.verdict == "deviating":
+        out.append(
+            _claim(
+                "trace",
+                "returned_slowly",
+                path.callee,
+                "context",
+                f"{path.callee} took {quantity(waited.incident, 'ms')} to answer {path.caller}, p95, instead "
+                f"of {quantity(waited.baseline, 'ms')}. The time was spent in {path.callee} or further down, "
+                "not on the way there.",
+                spec,
+                peer=path.caller,
+                first=waited.first,
+                last=waited.last,
+                sample_size=waited.samples,
+                partial=waited.partial,
+                data=_data(waited, "ms", path.latency_p95_ms),
+            )
+        )
+    return out
+
+
+def _judged_by_all_of_it(path: CallPath, way: Comparison, unanswered: Comparison, spec: WindowSpec) -> bool:
+    """Whether calls that nobody is known to have served say more than the time on the way of the others."""
+    if not path.callee_traced:
+        return True
+    if way.verdict == "deviating":
+        return False
+    if unanswered.verdict == "deviating":
+        return way.verdict == "insufficient" or _more_are_unmatched(path, spec)
+    return way.verdict == "insufficient" and not way.abnormal and unanswered.verdict == "healthy"
 
 
 def _addresses(path: CallPath, spec: WindowSpec) -> list[Observation]:
@@ -214,13 +253,11 @@ def _addresses(path: CallPath, spec: WindowSpec) -> list[Observation]:
 
 
 def _unmatched(path: CallPath, spec: WindowSpec) -> list[Observation]:
-    if not path.callee_traced:
-        return []  # this service never emits server spans, so there is nothing to miss
+    if not path.callee_traced or not _more_are_unmatched(path, spec):
+        return []  # where no call has a server span, there is nothing to miss
     calls_before, calls_after = _split(path.calls, spec)
     lost_before, lost_after = _split(path.unmatched, spec)
     before, after = _share(lost_before, calls_before), _share(lost_after, calls_after)
-    if after is None or not MARGINS["error_rate"].exceeded(after, before or 0.0):
-        return []
     return [
         _claim(
             "trace",
@@ -238,47 +275,24 @@ def _unmatched(path: CallPath, spec: WindowSpec) -> list[Observation]:
     ]
 
 
+def _more_are_unmatched(path: CallPath, spec: WindowSpec) -> bool:
+    calls_before, calls_after = _split(path.calls, spec)
+    lost_before, lost_after = _split(path.unmatched, spec)
+    before, after = _share(lost_before, calls_before), _share(lost_after, calls_after)
+    return after is not None and MARGINS["error_rate"].exceeded(after, before or 0.0)
+
+
 def _service(service: ServiceSpans, spec: WindowSpec, until: int | None) -> list[Observation]:
-    name = service.service
-    out = [
-        _error_rate(
-            "own_errors",
-            name,
-            None,
-            f"{name} requests failing inside {name}",
-            service.own_errors,
-            service.requests,
-            service.failures,
-            spec,
-            until,
-        )
-    ]
-    if service.own_time_known:
-        found = compare(
-            service.own_p95_ms,
-            service.requests,
-            spec,
-            MARGINS["latency"],
-            min_samples=MIN_CALLS,
-            until=until,
-        )
-        out.append(
-            _compared(
-                "trace", "own_latency", name, f"{name} own processing time, p95", "ms", found, spec
-            ).model_copy(update={"data": _data(found, "ms", service.own_p95_ms)})
-        )
+    out = [_own_errors(service, spec, until), _own_time(service, spec, until)]
     if len(service.versions) > 1:
-        seen = "; ".join(
-            f"{v.version} from {clock(v.first)}: {v.errors} of {v.requests} requests failed"
-            for v in service.versions
-        )
         out.append(
             _claim(
                 "trace",
                 "version",
-                name,
+                service.service,
                 "context",
-                f"{name} ran more than one version. {seen}.",
+                f"{service.service} ran more than one version. "
+                f"{'; '.join(_version(v, service.service) for v in service.versions)}.",
                 spec,
                 first=service.versions[-1].first,
                 sample_size=sum(v.requests for v in service.versions),
@@ -288,34 +302,95 @@ def _service(service: ServiceSpans, spec: WindowSpec, until: int | None) -> list
     return out
 
 
+def _version(use: VersionUse, service: str) -> str:
+    said = (
+        f"{use.errors} of {use.judged} requests failed inside {service}"
+        if use.judged
+        else f"{use.requests} requests, and whether they failed was not recorded"
+    )
+    return f"{use.version} from {clock(use.first)}: {said}"
+
+
+def _own_errors(service: ServiceSpans, spec: WindowSpec, until: int | None) -> Observation:
+    judged, requests = service.judged, service.requests
+    found, rates = _failing(service.own_errors, judged, requests, "requests", spec, until)
+    if strays := sum(service.unlinked_failures):
+        # Nobody knows which requests these failed calls belong to. Each may be why one of them failed.
+        rest = [max(0, n - s) for n, s in zip(service.own_errors, service.unlinked_failures, strict=True)]
+        surely, _ = _failing(rest, judged, requests, "requests", spec, until)
+        why = f"{strays:,} of its failed calls lost their parent span and may be the reason"
+        if surely.verdict != found.verdict:
+            found = _undecided(found, why)
+        elif found.verdict == "deviating":
+            found = replace(found, notes=(f"{why} for some of them", *found.notes))
+    subject = f"{service.service} requests failing inside {service.service}"
+    return _error_rate("own_errors", service.service, subject, found, rates, service.failures, judged, spec)
+
+
+def _own_time(service: ServiceSpans, spec: WindowSpec, until: int | None) -> Observation:
+    name = service.service
+    if service.own_time_known:
+        found = _slow(service.own_p95_ms, service.requests, spec, until)
+        subject = f"{name} own processing time, p95"
+        claim = _compared("trace", "own_latency", name, subject, "ms", found, spec)
+        return claim.model_copy(update={"data": _data(found, "ms", service.own_p95_ms)})
+    why = f"{service.calls_unlinked:,} of {service.calls_made:,} of its calls lost their parent span"
+    return _claim(
+        "trace",
+        "own_latency",
+        name,
+        "insufficient",
+        f"{name} own processing time cannot be judged: {why}. Nobody knows which requests waited for them.",
+        spec,
+        partial=True,
+        data={"notes": [why]},
+    )
+
+
+def _untraced(service: UntracedService, spec: WindowSpec) -> Observation:
+    name = service.service
+    if service.spans:
+        said = f"recorded {service.spans:,} spans and no request that it handled"
+    elif service.calls:
+        said = f"recorded no spans, and its callers recorded {service.calls:,} calls to it"
+    else:
+        said = "appears in no trace in this window"
+    return _claim(
+        "trace",
+        "own_spans",
+        name,
+        "insufficient",
+        f"{name} {said}. Whether it fails or is slow by itself cannot be judged from traces.",
+        spec,
+        partial=True,
+        data={"notes": ["it recorded no request that it handled"]},
+    )
+
+
 def _route(route: RouteUse, spec: WindowSpec, until: int | None) -> Observation:
     """What users saw. It says that something is wrong, never where, so it is context."""
-    errors = compare(
-        _rates(route.errors, route.requests),
-        route.requests,
-        spec,
-        MARGINS["error_rate"],
-        min_samples=MIN_CALLS,
-        until=until,
-    )
-    slow = compare(
-        route.latency_p95_ms, route.requests, spec, MARGINS["latency"], min_samples=MIN_CALLS, until=until
-    )
+    errors, rates = _failing(route.errors, route.judged, route.requests, "requests", spec, until)
+    slow = _slow(route.latency_p95_ms, route.requests, spec, until)
     firsts = [c.first for c in (errors, slow) if c.verdict == "deviating" and c.first is not None]
+    failing = (
+        f"{percent(errors.baseline)} → {percent(errors.incident)} of requests failing"
+        if any(route.judged)
+        else "whether requests failed was not recorded"
+    )
     return _claim(
         "trace",
         "route",
         route.service,
         "context",
-        f"{route.route} at {route.service}: {percent(errors.baseline)} → {percent(errors.incident)} of "
-        f"requests failing, p95 {quantity(slow.baseline, 'ms')} → {quantity(slow.incident, 'ms')}.",
+        f"{route.route} at {route.service}: {failing}, "
+        f"p95 {quantity(slow.baseline, 'ms')} → {quantity(slow.incident, 'ms')}.",
         spec,
         first=min(firsts, default=None),
         sample_size=sum(route.requests),
-        partial=errors.partial,
+        partial=errors.partial or slow.partial,
         data={
             "route": route.route,
-            "errors": _data(errors, "fraction of requests", _rates(route.errors, route.requests)),
+            "errors": _data(errors, "fraction of requests", rates),
             "latency": _data(slow, "ms", route.latency_p95_ms),
         },
         detail=route.route,
@@ -536,36 +611,74 @@ def _why_not(found: Comparison) -> str:
     return "; ".join(why) or "too little data"
 
 
+def _undecided(found: Comparison, why: str) -> Comparison:
+    return replace(
+        found, verdict="insufficient", first=None, last=None, run=0, abnormal=0, notes=(why, *found.notes)
+    )
+
+
+def _slow(
+    values: Sequence[float | None], samples: Sequence[int], spec: WindowSpec, until: int | None
+) -> Comparison:
+    return compare(values, samples, spec, MARGINS["latency"], min_samples=MIN_CALLS, until=until)
+
+
+def _failing(
+    part: Sequence[int],
+    judged: Sequence[int],
+    total: Sequence[int],
+    what: str,
+    spec: WindowSpec,
+    until: int | None,
+) -> tuple[Comparison, list[float | None]]:
+    """How often something failed, among those that recorded whether they did."""
+    rates = _rates(part, judged)
+    found = compare(rates, judged, spec, MARGINS["error_rate"], min_samples=MIN_CALLS, until=until)
+    if unknown := sum(total) - sum(judged):
+        note = f"{unknown:,} of {sum(total):,} {what} recorded no status"
+        found = replace(found, notes=(note, *found.notes) if any(judged) else (note,))
+    return found, rates
+
+
 def _error_rate(
     signal: str,
     service: str,
-    peer: str | None,
     subject: str,
-    errors: Sequence[int],
-    totals: Sequence[int],
+    found: Comparison,
+    rates: Sequence[float | None],
     failures: Sequence[Failure],
+    judged: Sequence[int],
     spec: WindowSpec,
-    until: int | None,
+    *,
+    peer: str | None = None,
 ) -> Observation:
-    rates = _rates(errors, totals)
-    found = compare(rates, totals, spec, MARGINS["error_rate"], min_samples=MIN_CALLS, until=until)
     obs = _compared("trace", signal, service, subject, "fraction of calls", found, spec, peer=peer)
     extra: dict[str, Any] = {"failures": [f.model_dump() for f in failures], "failure_kind": None}
     summary = obs.summary
-    if found.verdict == "deviating" and (cause := _cause(failures, found.first)):
+    if found.verdict == "deviating" and (cause := _cause(failures, judged, found.first, spec)):
         extra["failure_kind"] = cause.kind
-        said = ": ".join(part for part in (cause.code, clip(cause.message)) if part)
-        summary += f" Most common failure ({cause.kind}): {said or 'no message recorded'}."
+        kind = f"{cause.kind}, code {cause.code}" if cause.code else cause.kind
+        said = f'"{clip(cause.message)}" ({kind})' if cause.message else f"{kind}, without a message"
+        summary += f" Behind the rise: {said}."
     return obs.model_copy(
         update={"summary": summary, "data": _data(found, "fraction of calls", rates, **extra)}
     )
 
 
-def _cause(failures: Sequence[Failure], since: int | None) -> Failure | None:
-    """The failure behind a rise: one that began with it, not a trickle that was always there."""
+def _cause(
+    failures: Sequence[Failure], judged: Sequence[int], since: int | None, spec: WindowSpec
+) -> Failure | None:
+    """The failure behind a rise: the one that grew, and not one that was always there."""
     if since is None:
         return None
-    return max(failures, key=lambda f: (f.last >= since, f.first >= since, f.count), default=None)
+    at = spec.baseline + spec.index(since)
+    before, after = sum(judged[:at]), sum(judged[at:])
+
+    def grew(failure: Failure) -> tuple[float, int]:
+        usual = sum(failure.per_bucket[:at]) / before if before else 0.0
+        return sum(failure.per_bucket[at:]) - usual * after, failure.count
+
+    return max(failures, key=grew, default=None)
 
 
 # --- numbers and words -------------------------------------------------------

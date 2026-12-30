@@ -42,7 +42,7 @@ SPANS = pl.Schema(
         "peer_address": pl.String(),  # the address it dialled, when recorded
         "start_us": pl.Int64(),
         "duration_us": pl.Int64(),
-        "error": pl.Boolean(),
+        "error": pl.Boolean(),  # null: nobody recorded it. A span that ended without an error is false.
         "status_code": pl.String(),  # gRPC name or HTTP status
         "status_message": pl.String(),
         "route": pl.String(),
@@ -80,7 +80,7 @@ def conform(frame: pl.DataFrame, schema: pl.Schema) -> pl.DataFrame:
     )
 
 
-def through(spans: pl.DataFrame, services: Sequence[str]) -> pl.DataFrame:
+def through[Frame: (pl.DataFrame, pl.LazyFrame)](spans: Frame, services: Sequence[str]) -> Frame:
     """The whole traces in which one of the services was called or wrote a span.
 
     A service that nobody could reach wrote nothing, so the calls to it count as well.

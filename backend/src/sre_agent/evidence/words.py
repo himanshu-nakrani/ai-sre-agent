@@ -16,6 +16,13 @@ def signal_name(signal: str, stat: str = "") -> str:
         "disk_io": "disk I/O",
         "sockets": "open sockets",
         "request_rate": "traffic",
+        "own_errors": "own errors",
+        "own_latency": "own processing time",
+        "own_spans": "own requests",
+        "call_errors": "failures",
+        "call_latency": "call time",
+        "error_logs": "own error lines",
+        "dependency_logs": "reported failures",
     }
     return words.get(signal, signal)
 

@@ -137,6 +137,7 @@ class ToolService:
         return await asyncio.to_thread(
             summarise_spans,
             await asyncio.to_thread(_redacted, data, "operation", "status_message", "route", "peer_address"),
+            services=services,
             known_addresses=self._inventory.addresses,
             start=a.start,
             end=a.end,

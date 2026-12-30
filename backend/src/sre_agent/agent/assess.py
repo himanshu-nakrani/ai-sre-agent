@@ -17,12 +17,13 @@ from sre_agent.domain.ranking import SCORING_SOURCES, WEIGHTS, Candidate, rank, 
 from sre_agent.domain.report import Band, NextCheck
 from sre_agent.domain.steps import SOURCE_OF, TOOL_OF, Evidence
 from sre_agent.domain.windows import MARGINS, WindowSpec
-from sre_agent.evidence.words import clock, duration
+from sre_agent.evidence.words import clock, duration, signal_name
 
 Doubt = Literal["nothing_deviates", "cause_or_victim", "unseen_suspect", "missing_source", "too_close"]
 
 ONE_VOTE = WEIGHTS.corroboration / len(SCORING_SOURCES)  # what a score gains when one more source agrees
 DAY = 24 * 3600
+NAMED = 3  # names in one part of a warning; the evidence lists them all
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,12 +154,15 @@ def _band(contenders: Sequence[Candidate], doubt: Doubt | None, unheard: Collect
 # --- when (SPEC §8.1, SRE-02 AC3) --------------------------------------------
 
 
+_SEEN_FROM_OUTSIDE = ("route", "returned_errors", "returned_slowly")
+
+
 def _first_abnormal(seen: Sequence[Observation], entry: str) -> int | None:
     """The earliest sustained deviation at the alerting service or anything it reaches."""
     began = [
         (o.service, o.first)
         for o in seen
-        if o.first is not None and (o.verdict == "deviating" or o.signal in ("route", "returned_errors"))
+        if o.first is not None and (o.verdict == "deviating" or o.signal in _SEEN_FROM_OUTSIDE)
     ]
     path = reachable(seen).get(entry, set()) | {entry}
     traced = any(o.source == "trace" for o in seen)
@@ -193,9 +197,9 @@ def _linked(leader: Candidate, seen: Sequence[Observation], spec: WindowSpec) ->
 
 def _only_the_newest_fails(split: Observation) -> bool:
     *older, newest = split.data["versions"]
-    before = sum(v["requests"] for v in older)
+    before = sum(v["judged"] for v in older)
     rate = sum(v["errors"] for v in older) / before if before else 0.0
-    return MARGINS["error_rate"].exceeded(newest["errors"] / max(1, newest["requests"]), rate)
+    return MARGINS["error_rate"].exceeded(newest["errors"] / max(1, newest["judged"]), rate)
 
 
 # --- the next check ----------------------------------------------------------
@@ -282,6 +286,12 @@ def _warnings(evidence: Evidence, spec: WindowSpec, now: int) -> tuple[str, ...]
         judged = [
             o for o in evidence.observations if o.source == source and o.verdict in ("deviating", "healthy")
         ]
+        unknown = [o for o in evidence.observations if o.source == source and o.verdict == "insufficient"]
+        if unknown:
+            out.append(
+                f"{tool} could not judge {len(unknown)} of {len(judged) + len(unknown)} comparisons: "
+                f"{_by_signal(unknown)}."
+            )
         thin = [o for o in judged if o.partial]
         if thin:
             [(note, _)] = Counter(n for o in thin for n in o.data.get("notes", ())).most_common(1) or [
@@ -294,3 +304,14 @@ def _warnings(evidence: Evidence, spec: WindowSpec, now: int) -> tuple[str, ...]
             )
     out += [o.summary for o in evidence.observations if o.data.get("coverage") == "not_recorded"]
     return tuple(out)
+
+
+def _by_signal(claims: Iterable[Observation]) -> str:
+    about: dict[str, list[str]] = {}
+    for o in claims:
+        names = about.setdefault(signal_name(o.signal), [])
+        names.append(f"{o.peer} → {o.service}" if o.peer else str(o.service))
+    return "; ".join(
+        f"{signal} of {', '.join(names[:NAMED])}{f' and {len(names) - NAMED} more' if names[NAMED:] else ''}"
+        for signal, names in about.items()
+    )

@@ -53,6 +53,16 @@ async def test_asking_for_one_service_returns_whole_traces_through_it(case: Path
     assert data.frame.height == 3, "its caller's spans are needed to see the call"
 
 
+async def test_a_call_that_never_arrived_is_a_trace_through_the_callee_too(tmp_path: Path) -> None:
+    lost = spans(
+        span("t1", "a", "web", at=0),
+        span("t1", "b", "web", parent="a", kind="client", peer="cart", at=0, error=True),
+        span("t2", "d", "web", at=5),
+    )
+    data = await load_case(write_case(tmp_path / "lost", spans=lost)).backend.spans(["cart"], BASE, BASE + 60)
+    assert set(data.frame["span_id"]) == {"a", "b"}, "cart wrote nothing, and that is what matters"
+
+
 async def test_an_absent_source_is_unavailable_rather_than_empty(tmp_path: Path) -> None:
     backend = load_case(write_case(tmp_path / "bare", metrics=metrics((0, "cart", "cpu", 1.0)))).backend
     with pytest.raises(SourceUnavailable):

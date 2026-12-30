@@ -248,6 +248,13 @@ def test_the_first_abnormal_time_is_read_from_the_affected_path() -> None:
     assert found.first_abnormal == SPEC.onset, "nothing web calls reaches email"
 
 
+@pytest.mark.parametrize("signal", ["route", "returned_errors", "returned_slowly"])
+def test_what_users_and_callers_saw_counts_as_the_first_abnormal_time(signal: str) -> None:
+    seen = obs("trace", signal, "checkout", "context", peer="web")
+    found = run([*PAYMENT_ERRORS, seen.model_copy(update={"first": SPEC.onset - 60})])
+    assert found.first_abnormal == SPEC.onset - 60
+
+
 def test_without_traces_every_service_counts_as_the_affected_path() -> None:
     found = run(
         replaced(obs("metric", "memory", "email", "deviating", at=-2, ratio=9.0)), down=("trace_sample",)
@@ -302,8 +309,15 @@ def test_a_change_is_tied_to_the_fault_only_by_an_observation(deployed: str, at:
 
 def test_errors_on_only_the_new_version_tie_a_deploy_to_the_fault() -> None:
     versions: list[dict[str, Any]] = [
-        {"version": "v1", "requests": 900, "errors": 0, "first": SPEC.start, "last": SPEC.end},
-        {"version": "v2", "requests": 300, "errors": 240, "first": SPEC.onset - 60, "last": SPEC.end},
+        {"version": "v1", "requests": 900, "judged": 900, "errors": 0, "first": SPEC.start, "last": SPEC.end},
+        {
+            "version": "v2",
+            "requests": 300,
+            "judged": 300,
+            "errors": 240,
+            "first": SPEC.onset - 60,
+            "last": SPEC.end,
+        },
     ]
     split = obs("trace", "version", "payment", "context", versions=versions)
     assert [o.signal for o in run([*PAYMENT_ERRORS, split]).linked] == ["version"]
@@ -400,6 +414,23 @@ def test_partial_windows_are_reported_with_their_sizes() -> None:
     assert "1 of 16" in warning
     assert "baseline covers 12 of 30 buckets" in warning
     assert "1,600 samples" in warning
+
+
+def test_what_could_not_be_judged_is_named() -> None:
+    """Silence about it would read as if it had been looked at and found healthy."""
+    unknown = [
+        obs("trace", "own_errors", "web", "insufficient"),
+        obs("trace", "own_spans", "cart", "insufficient"),
+        obs("trace", "own_spans", "email", "insufficient"),
+        edge("checkout", "payment").model_copy(update={"verdict": "insufficient"}),
+        *(obs("metric", "error_rate", name, "insufficient") for name in NAMES),
+    ]
+    warnings = run(replaced(*unknown)).warnings
+    assert warnings == (
+        "metric_window could not judge 5 of 21 comparisons: error rate of web, checkout, payment and 2 more.",
+        "trace_sample could not judge 4 of 6 comparisons: own errors of web; own requests of cart, email; "
+        "call time of checkout → payment.",
+    )
 
 
 def test_data_that_stops_early_is_reported_as_stale() -> None:

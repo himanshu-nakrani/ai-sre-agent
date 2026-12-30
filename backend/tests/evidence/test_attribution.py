@@ -1,0 +1,528 @@
+"""Where an error or a delay is counted: in the caller, in the callee, or on the way between them.
+
+Every test starts from spans and ends at the claims made about them (docs/DECISIONS.md §4.1).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable, Iterator
+from typing import Any
+
+from sre_agent.domain.observation import Observation
+from sre_agent.domain.ranking import rank
+from sre_agent.domain.windows import WindowSpec
+from sre_agent.evidence.observe import observe
+from sre_agent.telemetry.backend import SpanData
+from sre_agent.tools.results import TraceSample
+from sre_agent.tools.summarise import summarise_spans
+from tests.builders import BASE, span, spans
+
+SPEC = WindowSpec(onset=BASE + 30 * 60)
+Rows = list[dict[str, Any]]
+
+
+def requests(per_minute: int = 12) -> Iterator[tuple[str, float, bool]]:
+    """Forty minutes of traffic: a trace id, when it began, and whether the fault is there yet."""
+    for n in range(40 * per_minute):
+        at = n * 60 / per_minute
+        yield f"t{n}", at, at >= 30 * 60
+
+
+def summary(rows: Rows, services: Iterable[str] = ()) -> TraceSample:
+    named = {r["service"] for r in rows} | {r["peer_service"] for r in rows if r["peer_service"]}
+    return summarise_spans(
+        SpanData(spans(*rows), data_until=SPEC.end),
+        services=sorted(services or named),
+        known_addresses={},
+        start=SPEC.start,
+        end=SPEC.end,
+        step=SPEC.step,
+    )
+
+
+class Seen(dict[tuple[str, str, str], Observation]):
+    """Claims by signal, caller (empty when there is none) and service."""
+
+    def verdict(self, signal: str, service: str, caller: str = "") -> str:
+        found = self.get((signal, caller, service))
+        return "nothing" if found is None else found.verdict
+
+    def text(self, signal: str, service: str, caller: str = "") -> str:
+        return self[signal, caller, service].summary
+
+    @property
+    def suspects(self) -> list[str]:
+        return [c.service for c in rank(self.values(), SPEC)]
+
+
+def look(rows: Rows, services: Iterable[str] = ()) -> Seen:
+    return Seen(
+        {(o.signal, o.peer or "", o.service or ""): o for o in observe(summary(rows, services), SPEC)}
+    )
+
+
+def served(trace: str, name: str, caller: str, callee: str, *, at: float, ms: float, **said: Any) -> Rows:
+    """A call that was answered: the caller's client span and the callee's server span under it."""
+    client = {k: v for k, v in said.items() if k != "inside"}
+    return [
+        span(trace, name, caller, parent="root", kind="client", peer=callee, at=at, ms=ms, **client),
+        span(trace, f"{name}-served", callee, parent=name, at=at, ms=ms - 2, **said.get("inside", {})),
+    ]
+
+
+# --- a status nobody recorded ------------------------------------------------
+
+
+def test_requests_without_a_status_are_not_successes() -> None:
+    rows = [
+        span(t, "root", "web", at=at, route="POST /checkout") | {"error": None} for t, at, _ in requests()
+    ]
+    seen = look(rows)
+    assert seen.verdict("own_errors", "web") == "insufficient"
+    assert "status" in seen.text("own_errors", "web")
+    assert "0%" not in seen.text("own_errors", "web")
+    assert seen["own_errors", "", "web"].sample_size == 0
+    assert "0%" not in seen.text("route", "web"), "the sentence about users must not claim success either"
+    assert "not recorded" in seen.text("route", "web")
+
+
+def test_a_rate_counts_only_requests_with_a_known_status() -> None:
+    rows = []
+    for n, (t, at, bad) in enumerate(requests(per_minute=24)):
+        status = (bad and n % 4 == 0) if n % 2 == 0 else None  # every second status is lost
+        rows.append(span(t, "root", "web", at=at) | {"error": status})
+    found = look(rows)["own_errors", "", "web"]
+    assert found.verdict == "deviating"
+    assert found.data["incident"] == 0.5, "half of the requests whose outcome is known"
+    assert found.sample_size == 12 * 40
+
+
+# --- a request that failed ---------------------------------------------------
+
+
+def test_a_call_that_always_fails_and_is_ignored_does_not_excuse_the_service() -> None:
+    rows: Rows = []
+    for t, at, bad in requests():
+        rows.append(
+            span(t, "root", "web", at=at, ms=50, error=bad, message="template error" if bad else None)
+        )
+        rows.append(
+            span(t, "ad", "web", parent="root", kind="client", peer="ads", at=at, ms=5, error=True, code="14")
+        )
+        rows += served(t, "cart", "web", "cart", at=at, ms=10)
+    seen = look(rows)
+    assert seen.verdict("own_errors", "web") == "deviating"
+    assert "template error" in seen.text("own_errors", "web")
+    assert seen.suspects[0] == "web"
+
+
+def test_a_failed_first_attempt_that_is_retried_does_not_excuse_the_service() -> None:
+    rows: Rows = []
+    for t, at, bad in requests():
+        rows.append(span(t, "root", "checkout", at=at, ms=50, error=bad))
+        rows.append(
+            span(t, "a", "checkout", parent="root", kind="client", peer="payment", at=at, ms=5, error=True)
+        )
+        rows += served(t, "b", "checkout", "payment", at=at + 0.01, ms=10)
+    assert look(rows).verdict("own_errors", "checkout") == "deviating"
+
+
+def flaky(*, now_down: bool) -> Rows:
+    """One call in five always failed and was tried again. An early look, three minutes after the alert."""
+    rows: Rows = []
+    for n, (t, at, bad) in enumerate(requests()):
+        if at >= 33 * 60:
+            break
+        rows.append(span(t, "root", "checkout", at=at, ms=50, error=bad, message="oops" if bad else None))
+        down = bad and now_down
+        if down or n % 5 == 0:
+            refused = {"error": True, "code": "14"}
+            rows.append(
+                span(t, "a", "checkout", parent="root", kind="client", peer="payment", at=at, ms=5, **refused)
+            )
+        if not down:
+            rows += served(t, "b", "checkout", "payment", at=at + 0.01, ms=10)
+    return rows
+
+
+def test_a_dependency_that_was_flaky_and_is_now_down_explains_the_failures() -> None:
+    seen = look(flaky(now_down=True))
+    assert seen.verdict("own_errors", "checkout") == "healthy", "its requests fail only when that call does"
+    assert seen.suspects[0] == "payment"
+
+
+def test_a_dependency_that_is_as_flaky_as_ever_explains_nothing() -> None:
+    assert look(flaky(now_down=False)).verdict("own_errors", "checkout") == "deviating"
+
+
+def test_one_failure_among_parallel_calls_explains_the_request() -> None:
+    rows: Rows = []
+    for t, at, bad in requests():
+        rows.append(span(t, "root", "web", at=at, ms=60, error=bad))
+        for n in range(6):
+            broken = {"error": bad and n == 1, "code": "13" if bad and n == 1 else None}
+            rows += served(t, f"c{n}", "web", "catalog", at=at + n / 1000, ms=30, **broken, inside=broken)
+    seen = look(rows)
+    assert seen.verdict("own_errors", "web") == "healthy", "the later calls that worked change nothing"
+    assert seen.verdict("own_errors", "catalog") == "deviating"
+    assert seen.suspects[0] == "catalog"
+
+
+def test_a_failed_call_to_nobody_in_particular_is_the_services_own_failure() -> None:
+    rows: Rows = []
+    for t, at, bad in requests():
+        rows.append(span(t, "root", "cart", at=at, ms=50, error=bad))
+        rows.append(
+            span(
+                t,
+                "store",
+                "cart",
+                parent="root",
+                kind="client",
+                at=at,
+                ms=5,
+                error=bad,
+                message="dial tcp: connection refused" if bad else None,
+            )
+        )
+    seen = look(rows)
+    assert seen.verdict("own_errors", "cart") == "deviating", "there is no other service to look at"
+    assert "connection refused" in seen.text("own_errors", "cart")
+
+
+# --- calls that lost their parent span ---------------------------------------
+
+
+def orders(*, payment_down: bool, crash: bool, stray: int = 0) -> Rows:
+    """checkout's calls to payment never say which request they belong to."""
+    rows: Rows = []
+    for n, (t, at, bad) in enumerate(requests(per_minute=30)):
+        failed = bad and (payment_down or crash)
+        refused = (bad and payment_down) or (stray > 0 and n % stray == 0)
+        rows.append(span(t, "root", "checkout", at=at, ms=45, error=failed))
+        rows.append(
+            span(
+                f"o{n}",
+                "call",
+                "checkout",
+                kind="client",
+                peer="payment",
+                at=at,
+                ms=12,
+                error=refused,
+                code="14" if refused else None,
+            )
+        )
+        if not refused:
+            rows.append(span(f"o{n}", "served", "payment", parent="call", at=at, ms=10))
+    return rows
+
+
+def test_a_failure_that_a_lost_call_may_explain_is_nobodys_yet() -> None:
+    seen = look(orders(payment_down=True, crash=False))
+    assert seen.verdict("own_errors", "checkout") == "insufficient"
+    assert "lost their parent span" in seen.text("own_errors", "checkout")
+    assert seen.suspects[0] == "payment"
+
+
+def test_a_few_lost_calls_cannot_explain_every_failure() -> None:
+    crashed = look(orders(payment_down=False, crash=True, stray=100))["own_errors", "", "checkout"]
+    assert crashed.verdict == "deviating"
+    assert crashed.partial, "they may still explain some"
+    quiet = look(orders(payment_down=False, crash=False, stray=100))
+    assert quiet.verdict("own_errors", "checkout") == "healthy"
+
+
+def test_own_time_that_cannot_be_known_is_said_to_be_unknown() -> None:
+    found = look(orders(payment_down=False, crash=False))["own_latency", "", "checkout"]
+    assert found.verdict == "insufficient"
+    assert found.partial
+    assert "1,200 of 1,200" in found.summary
+    assert "parent span" in found.summary
+
+
+# --- time --------------------------------------------------------------------
+
+
+def test_a_call_that_outlives_the_answer_is_not_waited_for() -> None:
+    rows: Rows = []
+    for t, at, bad in requests():
+        own = 900 if bad else 10
+        rows.append(span(t, "root", "web", at=at, ms=own))
+        rows += served(t, "bg", "web", "payment", at=at + (own - 1) / 1000, ms=5000)
+    found = look(rows)["own_latency", "", "web"]
+    assert found.verdict == "deviating"
+    assert found.data["incident"] == 899
+
+
+def test_an_answer_that_came_too_late_is_the_callees_doing() -> None:
+    rows: Rows = []
+    for t, at, bad in requests():
+        gave_up = {"error": bad, "message": "The operation was aborted" if bad else None}
+        rows.append(span(t, "root", "web", at=at, ms=2010 if bad else 30, error=bad))
+        rows.append(
+            span(
+                t,
+                "call",
+                "web",
+                parent="root",
+                kind="client",
+                peer="checkout",
+                at=at,
+                ms=2000 if bad else 20,
+                **gave_up,
+            )
+        )
+        rows.append(span(t, "served", "checkout", parent="call", at=at, ms=5000 if bad else 18))
+    seen = look(rows)
+    assert seen.verdict("call_errors", "checkout", "web") == "healthy", "nothing is wrong with the way there"
+    assert "too late" in seen.text("returned_errors", "checkout", "web")
+    assert seen.verdict("own_latency", "checkout") == "deviating"
+    assert seen.verdict("own_errors", "web") == "healthy"
+    assert seen.suspects[0] == "checkout"
+
+
+def test_a_shared_deadline_ends_both_sides_at_about_the_same_time() -> None:
+    """gRPC passes the deadline on, so the callee stops a network hop before its caller does."""
+    rows: Rows = []
+    for t, at, bad in requests():
+        rows.append(span(t, "root", "web", at=at, ms=2010 if bad else 30, error=bad))
+        rows.append(
+            span(
+                t,
+                "call",
+                "web",
+                parent="root",
+                kind="client",
+                peer="checkout",
+                at=at,
+                ms=2000 if bad else 20,
+                error=bad,
+                code="4" if bad else None,
+            )
+        )
+        rows.append(span(t, "served", "checkout", parent="call", at=at, ms=1950 if bad else 18))
+    seen = look(rows)
+    assert seen.verdict("call_errors", "checkout", "web") == "healthy"
+    assert seen.verdict("returned_errors", "checkout", "web") == "context"
+
+
+def test_a_quick_refusal_is_not_a_late_answer() -> None:
+    """An HTTP server does not mark a 400 as its error, and its client does. The callee is where to look."""
+    rows: Rows = []
+    for t, at, bad in requests():
+        rows.append(span(t, "root", "web", at=at, ms=50, error=bad))
+        refused = {"error": bad, "code": "400" if bad else "200"}
+        rows += served(t, "call", "web", "payment", at=at, ms=100, **refused)
+    seen = look(rows)
+    assert seen.verdict("call_errors", "payment", "web") == "deviating"
+    assert seen.suspects[0] == "payment"
+
+
+def test_a_callee_that_hangs_is_seen_through_its_callers_wait() -> None:
+    rows: Rows = []
+    for t, at, bad in requests():
+        wait = 20_000 if bad else 7
+        rows.append(span(t, "root", "checkout", at=at, ms=wait + 5))
+        rows.append(span(t, "call", "checkout", parent="root", kind="client", peer="payment", at=at, ms=wait))
+        if not bad:
+            rows.append(span(t, "served", "payment", parent="call", at=at, ms=5))
+    seen = look(rows)
+    found = seen["call_latency", "checkout", "payment"]
+    assert found.verdict == "deviating"
+    assert found.data["measures"] == "call"
+    assert "no payment server span" in found.summary
+    assert seen.suspects[0] == "payment"
+
+
+def answers(*, lost: Callable[[int, float], bool], ms: float = 10, way: float = 2, since: int = 30) -> Rows:
+    """web calls cart, and some of cart's spans get lost. What changes, changes ``since`` that minute."""
+    rows: Rows = []
+    for n, (t, at, _) in enumerate(requests(per_minute=48)):
+        changed = at >= since * 60
+        there, back = (ms, way) if changed else (10, 2)
+        rows.append(span(t, "root", "web", at=at, ms=there + back + 5))
+        gone = lost(n, at)
+        wait = there + (2 if gone else back)
+        rows.append(span(t, "call", "web", parent="root", kind="client", peer="cart", at=at, ms=wait))
+        if not gone:
+            rows.append(span(t, "served", "cart", parent="call", at=at, ms=there))
+    return rows
+
+
+def test_calls_are_still_judged_when_the_callee_stops_recording_spans() -> None:
+    seen = look(answers(lost=lambda _, at: at >= SPEC.baseline * 60))
+    found = seen["call_latency", "web", "cart"]
+    assert (found.verdict, found.data["measures"]) == ("healthy", "call"), "they take as long as ever"
+    assert seen.verdict("unmatched_calls", "cart", "web") == "context"
+
+
+def test_spans_that_always_got_lost_do_not_blame_the_way() -> None:
+    seen = look(answers(lost=lambda n, _: n % 3 == 0, ms=900))
+    found = seen["call_latency", "web", "cart"]
+    assert (found.verdict, found.data["measures"]) == ("healthy", "gap")
+    assert seen.verdict("returned_slowly", "cart", "web") == "context"
+    assert seen.verdict("own_latency", "cart") == "deviating"
+
+
+def test_a_way_that_just_became_slow_is_not_cleared_by_the_calls_that_got_lost() -> None:
+    seen = look(answers(lost=lambda n, _: n % 3 == 0, way=400, since=38))
+    assert seen.verdict("call_latency", "cart", "web") == "insufficient"
+
+
+def test_a_slow_answer_is_told_from_a_slow_network() -> None:
+    rows: Rows = []
+    for t, at, bad in requests():
+        rows.append(span(t, "root", "web", at=at, ms=910 if bad else 30))
+        rows += served(t, "call", "web", "cart", at=at, ms=900 if bad else 20)
+    seen = look(rows)
+    assert seen.verdict("call_latency", "cart", "web") == "healthy", "the way there is as fast as ever"
+    slowly = seen["returned_slowly", "web", "cart"]
+    assert slowly.verdict == "context"
+    assert slowly.first == SPEC.onset
+    assert "900 ms" in slowly.summary
+    assert seen.verdict("own_latency", "cart") == "deviating"
+
+
+def test_a_quiet_edge_says_nothing_about_slow_answers() -> None:
+    rows = [r for t, at, _ in requests() for r in [span(t, "root", "web", at=at, ms=30)]]
+    rows += [r for t, at, _ in requests() for r in served(t, "call", "web", "cart", at=at, ms=20)]
+    assert look(rows).verdict("returned_slowly", "cart", "web") == "nothing"
+
+
+# --- which failure is behind a rise ------------------------------------------
+
+
+def refusals(
+    *, ways: int = 1, blip: int = 0, odd: int = 0, declined: int = 0, kinds: int = 0, minutes: int = 40
+) -> Rows:
+    """An outage from the alert on, among other failures that have nothing to do with it."""
+    rows: Rows = []
+    outage = ["connection refused", "connection refused", "no such host", "network is unreachable"]
+    for n, (t, at, bad) in enumerate(requests(per_minute=120)):
+        if at >= minutes * 60:
+            break
+        place, said = n % 120, None
+        if place < declined:
+            said = ("13", "card declined")
+        elif place < declined + 2 * kinds:
+            said = ("13", f"code {'abcdef'[(place - declined) // 2]}")
+        elif n - 3600 in range(odd):
+            said = ("13", "malformed card number")
+        elif (bad and n % 6 == 0) or n - 640 in range(blip):
+            said = ("14", outage[n // 6 % 4] if ways > 1 else outage[0])
+        told = {"error": said is not None, "code": said and said[0], "message": said and said[1]}
+        rows.append(span(t, "root", "web", at=at, ms=30, error=said is not None))
+        rows.append(
+            span(t, "call", "web", parent="root", kind="client", peer="payment", at=at, ms=10, **told)
+        )
+        if said is None:
+            rows.append(span(t, "served", "payment", parent="call", at=at, ms=8))
+    return rows
+
+
+def test_the_failure_behind_a_rise_is_the_one_that_grew() -> None:
+    for name, noise in {
+        "nothing else": {},
+        "one refused call long before, one odd failure after": {"blip": 1, "odd": 1},
+        "three refused calls long before, one odd failure after": {"blip": 3, "odd": 1},
+        "ten declined cards a minute all along": {"declined": 10},
+        "declined cards all along, and more than one way to fail to connect": {"declined": 10, "ways": 3},
+        "declined cards all along and a refused call long before": {"declined": 10, "blip": 1},
+        "an early look, and six kinds of failure that were always there": {"kinds": 6, "minutes": 33},
+    }.items():
+        found = look(refusals(**noise))["call_errors", "web", "payment"]
+        assert found.data["failure_kind"] == "connection", name
+        assert "connection refused" in found.summary, name
+
+
+# --- asking about some of the services ---------------------------------------
+
+
+def shop(refused_every: int = 2) -> Rows:
+    """web calls cart and payment. Payment refuses some calls, and web fails some requests of its own."""
+    rows: Rows = []
+    for n, (t, at, bad) in enumerate(requests(per_minute=48)):
+        refused = bad and n % refused_every == 0
+        if n % 4 == 3:  # a page that needs nobody, and breaks as well
+            rows.append(span(t, "root", "web", at=at, ms=20, error=bad, route="GET /"))
+            continue
+        rows.append(span(t, "root", "web", at=at, ms=40, error=refused, route="POST /checkout"))
+        rows += served(t, "cart", "web", "cart", at=at, ms=10)
+        code = {"error": refused, "code": "14" if refused else None}
+        rows.append(span(t, "pay", "web", parent="root", kind="client", peer="payment", at=at, ms=9, **code))
+        rows.append(span(t, "db", "web", parent="root", kind="client", peer="redis", at=at, ms=1))
+        if not refused:
+            rows.append(span(t, "pay-served", "payment", parent="pay", at=at, ms=7))
+    return rows
+
+
+def through(rows: Rows, services: Iterable[str]) -> Rows:
+    """What a source returns when it is asked about these services: every trace they appear in."""
+    traces = {r["trace_id"] for r in rows if {r["service"], r["peer_service"]} & set(services)}
+    return [r for r in rows if r["trace_id"] in traces]
+
+
+def test_a_narrow_question_gets_the_answers_of_a_wide_one() -> None:
+    rows = shop()
+    everything = look(rows)
+    for asked in (["payment"], ["cart"], ["web"], ["cart", "payment"]):
+        narrow = look(through(rows, asked), asked)
+        assert narrow, asked
+        for key, found in narrow.items():
+            assert set(key[1:]) & set(asked), f"{asked}: {key} was judged on a selection of its traffic"
+            assert (found.verdict, found.sample_size) == (
+                everything[key].verdict,
+                everything[key].sample_size,
+            ), (asked, key)
+
+
+def test_a_service_without_spans_of_its_own_is_mentioned() -> None:
+    rows = shop()
+    redis = look(rows)["own_spans", "", "redis"]
+    assert (redis.verdict, redis.partial) == ("insufficient", True)
+    assert "recorded no spans" in redis.summary
+    nobody = look(rows, ["web", "ledger"])["own_spans", "", "ledger"]
+    assert nobody.verdict == "insufficient"
+    assert "appears in no trace" in nobody.summary
+    assert ("own_spans", "", "web") not in look(rows)
+
+
+# --- reading spans -----------------------------------------------------------
+
+
+def test_a_span_that_was_stored_twice_counts_once() -> None:
+    rows = shop()
+    assert summary(rows + rows[: len(rows) // 2]) == summary(rows)
+
+
+def test_an_internal_call_that_lost_its_parent_is_not_a_way_in() -> None:
+    rows: Rows = []
+    for n, (t, at, _) in enumerate(requests()):
+        rows.append(span(t, "root", "web", parent="load-generator", at=at, ms=30, route="GET /"))
+        rows += served(t, "call", "web", "cart", at=at, ms=20)
+        if n % 10 == 0:
+            rows[-1]["parent_id"] = "lost"
+    assert [(r.service, r.route) for r in summary(rows).routes] == [("web", "GET /")]
+
+
+def test_the_split_by_version_says_whose_failures_it_counts() -> None:
+    rows: Rows = []
+    for t, at, bad in requests():
+        rows.append(span(t, "root", "checkout", at=at, ms=50, error=bad, version="2.0" if bad else "1.0"))
+        rows.append(
+            span(
+                t,
+                "call",
+                "checkout",
+                parent="root",
+                kind="client",
+                peer="payment",
+                at=at,
+                ms=5,
+                error=bad,
+                code="14" if bad else None,
+            )
+        )
+    text = look(rows).text("version", "checkout")
+    assert "0 of 120 requests failed inside checkout" in text

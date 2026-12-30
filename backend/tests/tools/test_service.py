@@ -42,6 +42,22 @@ async def test_an_alias_is_resolved_to_the_canonical_name(tools: ToolService) ->
     assert {s.service for s in result.missing} == {"web"}, "one service, asked for twice"
 
 
+async def test_a_trace_sample_is_about_the_services_that_were_asked_for(tmp_path: Path) -> None:
+    rows = spans(
+        span("t", "a", "web"),
+        span("t", "b", "web", parent="a", kind="client", peer="cart"),
+        span("t", "c", "cart", parent="b"),
+        span("t", "d", "web", parent="a", kind="client", peer="payment"),
+    )
+    case = load_case(write_case(tmp_path / "case", spans=rows))
+    asked = {"services": ["cart", "payment"], **WINDOW}
+    found = await ToolService(case.inventory, case.backend).call("trace_sample", asked)
+    assert isinstance(found, TraceSample)
+    assert [(p.caller, p.callee) for p in found.paths] == [("web", "cart"), ("web", "payment")]
+    assert [s.service for s in found.services] == ["cart"]
+    assert [(u.service, u.calls) for u in found.untraced] == [("payment", 1)]
+
+
 @pytest.mark.parametrize(
     ("tool", "args", "code"),
     [

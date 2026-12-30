@@ -69,6 +69,15 @@ def test_request_rate_is_context_and_never_a_symptom() -> None:
     assert "10" in obs.summary
 
 
+def trace_result(rows, known=None, *, sampled=False):  # type: ignore[no-untyped-def]
+    return summarise_spans(
+        SpanData(spans(*rows), data_until=SPEC.end, sampled=sampled),
+        services=sorted({r["service"] for r in rows}),
+        known_addresses=known or {},
+        **GRID,
+    )
+
+
 def checkout_trace(i: int, t: float, *, connect: bool):  # type: ignore[no-untyped-def]
     root = span(f"t{i}", "a", "checkout", at=t, ms=50, error=not connect, code=None if connect else "13")
     call = span(
@@ -90,9 +99,7 @@ def checkout_trace(i: int, t: float, *, connect: bool):  # type: ignore[no-untyp
 
 def test_an_unreachable_callee_yields_positive_and_inconclusive_evidence() -> None:
     rows = [r for i in range(480) for r in checkout_trace(i, i * 5, connect=i * 5 < 30 * 60)]
-    result = summarise_spans(
-        SpanData(spans(*rows), data_until=SPEC.end), known_addresses={"payment": ("payment:50051",)}, **GRID
-    )
+    result = trace_result(rows, {"payment": ("payment:50051",)})
     found = {(o.signal, o.service, o.peer): o for o in observe(result, SPEC)}
 
     errors = found["call_errors", "payment", "checkout"]
@@ -111,7 +118,7 @@ def test_an_unreachable_callee_yields_positive_and_inconclusive_evidence() -> No
 
 def test_error_rates_need_enough_requests_to_mean_anything() -> None:
     rows = [r for i in range(80) for r in checkout_trace(i, i * 30, connect=i * 30 < 30 * 60)]
-    result = summarise_spans(SpanData(spans(*rows), data_until=SPEC.end), known_addresses={}, **GRID)
+    result = trace_result(rows)
     errors = next(o for o in observe(result, SPEC) if o.signal == "call_errors")
     assert errors.verdict == "insufficient", "two calls a minute cannot support an error rate"
 
@@ -170,9 +177,7 @@ def test_changes_can_be_looked_up_further_back_without_counting_one_twice() -> N
 
 def test_an_address_that_was_always_unregistered_is_a_stale_list_not_a_fault() -> None:
     rows = [r for i in range(480) for r in checkout_trace(i, i * 5, connect=True)]
-    result = summarise_spans(
-        SpanData(spans(*rows), data_until=SPEC.end), known_addresses={"payment": ("payment:9999",)}, **GRID
-    )
+    result = trace_result(rows, {"payment": ("payment:9999",)})
     [obs] = [o for o in observe(result, SPEC) if o.signal == "address_mismatch"]
     assert obs.verdict == "context"
     assert "already in use before the incident" in obs.summary
@@ -187,7 +192,7 @@ def test_errors_passed_up_by_a_callee_are_explained_but_never_scored_on_the_edge
         ]
 
     rows = [r for i in range(480) for r in failing(i, i * 5, i * 5 >= 30 * 60)]
-    result = summarise_spans(SpanData(spans(*rows), data_until=SPEC.end), known_addresses={}, **GRID)
+    result = trace_result(rows)
     found = {(o.signal, o.service, o.peer): o for o in observe(result, SPEC)}
     assert found["call_errors", "payment", "web"].verdict == "healthy"
     assert found["returned_errors", "payment", "web"].verdict == "context"
@@ -201,7 +206,7 @@ def test_a_service_running_two_versions_gets_its_errors_split_by_version() -> No
         span(f"t{i}", "a", "cart", at=i * 5, version="1.5" if i >= 360 else "1.4", error=i >= 360)
         for i in range(480)
     ]
-    result = summarise_spans(SpanData(spans(*rows), data_until=SPEC.end), known_addresses={}, **GRID)
+    result = trace_result(rows)
     [obs] = [o for o in observe(result, SPEC) if o.signal == "version"]
     assert obs.first == SPEC.onset
     assert "1.4" in obs.summary
@@ -210,10 +215,7 @@ def test_a_service_running_two_versions_gets_its_errors_split_by_version() -> No
 
 def test_a_sampled_trace_source_marks_every_trace_observation_partial() -> None:
     rows = [r for i in range(480) for r in checkout_trace(i, i * 5, connect=True)]
-    result = summarise_spans(
-        SpanData(spans(*rows), data_until=SPEC.end, sampled=True), known_addresses={}, **GRID
-    )
-    seen = observe(result, SPEC)
+    seen = observe(trace_result(rows, sampled=True), SPEC)
     assert seen
     assert all(o.partial for o in seen)
 

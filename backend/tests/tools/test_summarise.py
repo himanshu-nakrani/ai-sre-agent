@@ -12,7 +12,9 @@ GRID = {"start": BASE, "end": BASE + 180, "step": 60}
 
 
 def trace_sample(*rows: dict, known: dict[str, tuple[str, ...]] | None = None):  # type: ignore[no-untyped-def,type-arg]
-    return summarise_spans(SpanData(spans(*rows), data_until=BASE + 180), known_addresses=known or {}, **GRID)
+    named = {r["service"] for r in rows} | {r["peer_service"] for r in rows if r["peer_service"]}
+    data = SpanData(spans(*rows), data_until=BASE + 180)
+    return summarise_spans(data, services=sorted(named), known_addresses=known or {}, **GRID)
 
 
 def path(result, caller: str, callee: str):  # type: ignore[no-untyped-def]

@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict
 from sre_agent.domain.alert import Alert
 from sre_agent.domain.inventory import Inventory, Service
 from sre_agent.telemetry.backend import ChangeData, LogData, MetricData, SourceUnavailable, SpanData
-from sre_agent.telemetry.records import CHANGES, LOGS, METRICS, SPANS, conform
+from sre_agent.telemetry.records import CHANGES, LOGS, METRICS, SPANS, conform, through
 
 US = 1_000_000
 
@@ -67,10 +67,9 @@ class ReplayBackend:
         def read() -> SpanData:
             rows = self._scan("spans")
             window = rows.filter(pl.col("start_us").is_between(start * US, end * US, closed="left"))
-            through = window.filter(pl.col("service").is_in(list(services))).select("trace_id").unique()
             until = _newest(rows, "start_us", end * US)
             return SpanData(
-                frame=conform(window.join(through, on="trace_id", how="semi").collect(), SPANS),
+                frame=conform(through(window, services).collect(), SPANS),
                 data_until=None if until is None else until // US,
             )
 
