@@ -45,6 +45,7 @@ async def test_data_until_is_about_the_source_and_not_the_query(case: Path) -> N
     assert data.frame.is_empty()
     assert data.data_until == BASE + 10, "the source has data; this service just has none"
     assert (await backend.logs(["cart"], BASE, BASE + 3600)).data_until == BASE + 20
+    assert (await backend.spans(["cart"], BASE, BASE + 3600)).data_until == BASE + 5
 
 
 async def test_asking_for_one_service_returns_whole_traces_through_it(case: Path) -> None:

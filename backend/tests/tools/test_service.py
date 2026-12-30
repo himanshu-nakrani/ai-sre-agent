@@ -1,9 +1,11 @@
 """SPEC §5.3 step 3 and §10: arguments are untrusted. Code decides what a tool may touch."""
 
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
+from sre_agent.telemetry.backend import TelemetryBackend
 from sre_agent.telemetry.replay import load_case
 from sre_agent.tools.results import ChangeList, LogSearch, MetricWindow, TraceSample
 from sre_agent.tools.service import TOOLS, ToolError, ToolService
@@ -75,11 +77,13 @@ async def test_a_trace_sample_is_about_the_services_that_were_asked_for(tmp_path
     ],
 )
 async def test_bad_arguments_are_refused_before_any_source_is_asked(
-    tools: ToolService, tool: str, args: dict[str, object], code: str
+    tmp_path: Path, tool: str, args: dict[str, object], code: str
 ) -> None:
+    source = AsyncMock(spec=TelemetryBackend)
     with pytest.raises(ToolError) as refused:
-        await tools.call(tool, args)
+        await ToolService(load_case(write_case(tmp_path / "case")).inventory, source).call(tool, args)
     assert refused.value.code == code
+    assert not source.mock_calls
 
 
 async def test_an_unavailable_source_keeps_its_own_error_code(tmp_path: Path) -> None:

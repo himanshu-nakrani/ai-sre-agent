@@ -188,9 +188,9 @@ def test_the_quick_filter_never_skips_a_line_the_rules_would_change(line: str) -
 def test_no_line_can_stall_the_rules(piece: str) -> None:
     """Whoever can write a log line chooses its shape, so the time must not grow with its square."""
     line = piece * (200_000 // len(piece))
-    began = time.perf_counter()
+    began = time.thread_time()  # on a busy machine the clock on the wall would say more about the others
     redact(line)
-    assert time.perf_counter() - began < 2.0
+    assert time.thread_time() - began < 2.0
 
 
 def test_a_placeholder_is_found_wherever_it_is() -> None:
