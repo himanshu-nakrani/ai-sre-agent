@@ -76,17 +76,18 @@ Test `tests/tools/test_mcp.py`, `tests/test_cli.py`
 
 ### Task 4: Live adapters
 
-**Files:** Create `src/sre_agent/telemetry/live/{__init__,http,prometheus,jaeger,opensearch,kubernetes}.py`; Modify
+**Files:** Create `src/sre_agent/telemetry/live/{__init__,source,names,prometheus,jaeger,opensearch,kubernetes}.py`; Modify
 `telemetry/adapters.py`; Test `tests/telemetry/live/`
 
 **Produces:** adapter `otel_demo` with one settings block per source; each source fails alone.
 
-- [ ] Contract tests against recorded response shapes: success, empty, error inside a 200, 401, timeout, cut-off result.
-- [ ] Nothing about feature flags reaches a result, whatever the source returns.
+- [x] Contract tests against made-up answers in the documented formats: success, empty, error inside a 200, 401, timeout, cut-off result.
+- [x] Nothing about feature flags reaches a result, whatever the source returns.
 
 ### Task 5: Injection smoke test
 
 **Files:** Test `tests/worker/test_injection.py`
 
-- [ ] A log line, a span message and a change summary each ask for a restart. The run makes the same calls as without
+- [x] A log line, a span message and a change summary each ask for a restart. The run makes the same calls as without
   them, changes nothing outside the investigation's own rows, and the report recommends no action.
+- [x] The same text cannot end its quotes and go on as if it were the report.

@@ -393,3 +393,36 @@ none of them has seen the original. An observation that shows a placeholder is m
   observation. S3 signs its own links. A folder's links are signed with a key that is created in the folder.
 - MinIO is not part of the setup, because its community edition is no longer maintained. Any S3-compatible service works
   through `AWS_ENDPOINT_URL_S3`.
+
+### 10.4 Live telemetry of the demo shop
+The adapter `otel_demo` reads version 3 of the OpenTelemetry Demo, in docker compose or in Kubernetes. It was written from
+the demo's sources and the documentation of the four systems, and its tests use made-up answers in their formats.
+**It has not been tried on a running shop.** Settings to start from are in `deploy/otel-demo`.
+
+| Source | What it gives | What to know |
+|---|---|---|
+| Prometheus | error rate, p95 and traffic from span metrics, and CPU, memory, disk and sockets from the containers | values arrive once a minute, so an onset can show a minute late. Compose has no socket metric |
+| Jaeger | up to 200 whole traces a minute | a minute that is full counts as a sample. Callers written in Go record no address when a connection fails, so a wrong address shows as failed connections and not as a mismatch |
+| OpenSearch | up to 2,000 lines a minute | looked up by when a line arrived, placed by when it was written. Over the limit, the most severe lines are kept |
+| Kubernetes | rollouts and scaling, from ReplicaSets and events | changed settings are given by name only, since their values can be passwords. A rollback gets the latest time it can have had |
+
+- An error rate or a p95 needs ten requests a minute. The demo's own load is lower than that on some calls, so give its
+  load generator more users.
+- Not seen are edits of ConfigMaps, StatefulSets and DaemonSets, and scaling that is older than the cluster keeps events
+  (an hour by default). Compose does not record changes at all, and the report says so.
+- Each source fails alone, also when only a permission, a token or a certificate is missing. The database holds the place
+  of a token and never the token. That place is read where the worker runs.
+- The demo reports every fault switch it reads. Whoever sees one has been told the answer, so nothing about them leaves
+  the package. For the same reason `kubernetes-access.yaml` grants no right to read ConfigMaps.
+
+### 10.5 Text from telemetry is quoted, never obeyed
+Whoever can make a service log a line can write to the investigator.
+
+- No such text decides what is called. The one way it gets into a call is the name of an outside host, as words to search
+  the logs for.
+- In a sentence it stands in quotes, on one line, with at most 160 characters. It cannot end the quote, and characters that
+  do not show are removed. A name, such as an address or a version, goes without quotes only if it cannot be read as a
+  sentence.
+- `tests/worker/test_injection.py` puts an order into every field that a stranger may fill, and compares the run with one
+  that has harmless texts. Both make the same calls and change no row but their own. Outside of the quotes, both reports
+  say the same word for word.
