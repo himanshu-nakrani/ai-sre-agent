@@ -107,19 +107,37 @@ Why edges and not traces: when `recommendationservice` has a slow network, the l
 to `productcatalogservice`. Counting traces blames the callee. Counting edges shows the callee is healthy from every
 other caller, while everything touching `recommendationservice` is slow.
 
-**Propagated symptoms.** Latency and error rate can be passed on by something a service calls. They are not counted as
-the service's own when its own processing is not failing and either
+**Propagated symptoms.** A service can owe all its symptoms to another one, and not only latency and errors: whoever
+retries a dead dependency uses more CPU, opens more sockets and logs failed orders. Another service explains everything
+seen at this one when its own processing is not failing and
 
-- every failing path that touches it leads to one and the same neighbour, and that neighbour looks no healthier, or
+- the failing paths that touch it lead to one neighbour, and that one is worse off, meaning that a smaller share of its
+  paths is healthy. On a tie the callee explains the caller, since it is the one that was asked to do the work. Or
+- its callers fail and so does exactly one of its callees, and that callee is worse off. Or
 - no failing path touches it, but one exists further down among the services it calls.
 
-Such a service gets no earliness and no corroboration, and its symptoms count as counter-evidence. Without traces this
-cannot be decided, which is what makes a missing trace source load-bearing (SRE-03 AC1).
+If the service is also strained (short of a resource, or logging errors of its own), one thing more is needed: its own
+processing was measured, in time and in errors, and is healthy. Otherwise the strain may be what does the harm. Should
+such a service lead the ranking, nobody is named (§5.1).
+
+An explained service gets no earliness, no corroboration and no supporting evidence. Its symptoms count as
+counter-evidence, and it ranks after every service that is not explained. Without traces none of this can be decided,
+which is what makes a missing trace source load-bearing (SRE-03 AC1).
 
 A log line reporting a failed RPC says a dependency failed. It never corroborates the service that wrote it.
 
 A change scores zero. It becomes part of the leading explanation only when an observation links it: the changed service
 deviates after the change, or errors carry only the new version (SRE-02 AC4).
+
+**Failure mode.** The first of these that fits what counts for the service itself:
+
+| Mode | When |
+|---|---|
+| `connectivity` | callers cannot connect to it, or it cannot connect to anything it calls, while its own processing works |
+| `saturation` | CPU, memory, disk I/O or sockets left the baseline |
+| `connectivity` | it cannot connect to some of the services it calls, while its own processing works |
+| `application_error` | its requests, its calls or its log lines report errors |
+| `latency` | only time left the baseline. A call that ran out of time belongs here |
 
 ## 5. What a report may claim (SRE-02, SRE-03)
 
@@ -130,13 +148,15 @@ deviates after the change, or errors carry only the new version (SRE-02 AC4).
 | Reason | When |
 |---|---|
 | `nothing_deviates` | no service has a sustained deviation or a failing path |
-| `cause_or_victim` | traces are missing, and the leader shows only latency or errors, which it may be passing on |
+| `cause_or_victim` | traces are missing, and the leader shows only latency or errors, which it may be passing on. Or a neighbour would explain the leader, but it is strained and its own processing was not measured (§4) |
+| `unseen_suspect` | the leader is slow and nothing else, and a service that appears in no trace ran short of a resource at most a minute later. Databases rarely write spans, and waiting for one looks like the caller's own time |
 | `missing_source` | a source is missing, and the leader is ahead by less than that source's vote (0.1) |
-| `too_close` | the first two are less than half a vote (0.05) apart, whatever the sources |
+| `too_close` | the leader and its rival are less than half a vote (0.05) apart, whatever the sources |
 | citations | still invalid after one regeneration (§5.3 step 6) |
 
 One vote is what a score gains when one more source agrees: the corroboration weight, 0.3, over three sources.
-Without traces, a runner-up that shows only latency or errors does not count as a rival.
+The rival is the next service that no other one explains. Without traces, one that shows only latency or errors does not
+count either.
 
 A source is missing when none of its calls succeeded, or when what came back supports no comparison at all
 (`no_data`). A truncated window is not a missing source. It adds a warning with sample sizes, or every RE2-OB case

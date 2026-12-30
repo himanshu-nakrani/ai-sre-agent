@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -42,8 +42,12 @@ _UNDECIDED: Mapping[Doubt, str] = {
         "No service moved away from its own baseline around the alert, so the evidence points at nobody."
     ),
     "cause_or_victim": (
-        "Services show symptoms, but without traces nothing tells the one that failed from those that only "
-        "passed the failure on."
+        "Services show symptoms, but nothing that was measured tells the one that failed from those that "
+        "only passed the failure on."
+    ),
+    "unseen_suspect": (
+        "The service that became slow may only be waiting for another one, which ran out of resources in "
+        "time to cause it and appears in no trace."
     ),
     "missing_source": (
         "The two best explanations are close, and the missing evidence could reverse their order."
@@ -74,7 +78,7 @@ def compose(
     words = draft or plain(found)
     leader = found.leader
     state: ReportState = "insufficient_evidence"
-    cited = tuple(o for c in found.ranked[:2] for o in c.supporting)
+    cited = tuple(o for c in found.contenders for o in c.supporting)
     if leader is not None:
         state = "partial" if cut_short else "complete"
         cited = _supporting(found)
@@ -163,19 +167,41 @@ def _lead(found: Assessment, leader: Candidate) -> str:
         said.append(
             "Missing server spans alone would be inconclusive; the failed connection is the evidence."
         )
-    victims = [c.service for c in found.ranked[1:] if c.propagated_from == leader.service]
+    victims = _victims(leader, found.ranked)
     if victims:
-        named = ", ".join(victims[:3]) + (f" and {len(victims) - 3} more" if len(victims) > 3 else "")
-        said.append(f"What is wrong at {named} follows from it.")
+        said.append(f"What is wrong at {_listed(victims)} follows from it.")
     return " ".join(said)
+
+
+def _victims(leader: Candidate, ranked: Sequence[Candidate]) -> list[str]:
+    """Everyone the failure was passed on to, nearest first."""
+    reached = [leader.service]
+    for name in reached:  # grows while it is read
+        reached += [c.service for c in ranked if c.propagated_from == name and c.service not in reached]
+    return reached[1:]
+
+
+def _listed(names: Sequence[str], limit: int = 3) -> str:
+    shown = list(names[:limit])
+    if len(names) > limit:
+        shown.append(f"{len(names) - limit} more")
+    return " and ".join([", ".join(shown[:-1]), shown[-1]] if len(shown) > 1 else shown)
 
 
 def _states(candidate: Candidate, since: int | None, *, first: bool = False) -> str:
     claim = "is the first service to fail" if first else "could have failed on its own"
-    if candidate.failure_mode == "connectivity":
+    if candidate.unreached_by:
         claim = "cannot be reached"  # which says nothing about the service itself
+    elif candidate.failure_mode == "connectivity":
+        claim = "cannot reach services it calls"
     details = " ".join(o.summary for o in _most_telling(candidate))
-    return f"{candidate.service} {claim}: {_SAYS[candidate.failure_mode]}, from {clock(since)}. {details}"
+    return f"{candidate.service} {claim}: {_symptom(candidate)}, from {clock(since)}. {details}"
+
+
+def _symptom(candidate: Candidate) -> str:
+    if candidate.failure_mode == "connectivity" and not candidate.unreached_by:
+        return "its connections to them fail"
+    return _SAYS[candidate.failure_mode]
 
 
 def _most_telling(candidate: Candidate) -> list[Observation]:
@@ -208,7 +234,7 @@ def _why_lower(rival: Candidate, leader: Candidate) -> str:
     }
     reason = max(lost, key=lambda k: lost[k])
     return (
-        f"{rival.service} may have failed on its own ({_SAYS[rival.failure_mode]}). It scores "
+        f"{rival.service} may have failed on its own ({_symptom(rival)}). It scores "
         f"{rival.score:.2f} against {leader.score:.2f}, mainly because {reason}."
     )
 

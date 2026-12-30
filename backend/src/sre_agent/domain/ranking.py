@@ -58,9 +58,17 @@ class Candidate:
     first: int | None  # earliest deviation that is the service's own
     failure_mode: FailureMode
     propagated_from: str | None  # set when another service explains everything seen here
-    supporting: tuple[Observation, ...]
-    counter: tuple[Observation, ...]
+    perhaps_from: str | None  # set when it would, if this service's own work had been measured and was fine
+    supporting: tuple[Observation, ...]  # nothing, when another service explains it all
+    counter: tuple[Observation, ...]  # what is healthy, and what another service explains
     sources: tuple[Source, ...]  # sources that point at this service
+
+    @property
+    def unreached_by(self) -> tuple[str, ...]:
+        """For a connectivity fault, the callers that do not get through. Empty if it is the one cut off."""
+        if self.failure_mode != "connectivity":
+            return ()
+        return tuple(sorted(caller for caller, callee in _broken(self.supporting) if callee == self.service))
 
 
 @dataclass(slots=True)
@@ -71,6 +79,7 @@ class _Evidence:
     logs: Observation | None = None
     failing: set[Path] = field(default_factory=set)
     healthy: set[Path] = field(default_factory=set)
+    working: set[str] = field(default_factory=set)  # the parts of its own work that were seen to be healthy
 
     @property
     def path_health(self) -> float:
@@ -84,6 +93,12 @@ class _Evidence:
             or any(o.verdict == "deviating" for o in self.metrics.values())
             or (self.logs is not None and self.logs.verdict == "deviating")
         )
+
+    @property
+    def strained(self) -> bool:
+        """Short of a resource, or logging failures of its own. A slow callee can cause that, or it can."""
+        short = any(o.verdict == "deviating" for s, o in self.metrics.items() if s in RESOURCE)
+        return short or (self.logs is not None and self.logs.verdict == "deviating")
 
 
 def rank(
@@ -99,13 +114,16 @@ def rank(
     failing = {path for path, seen in paths.items() if any(o.verdict == "deviating" for o in seen)}
     evidence = _by_service(current, paths, failing)
     reach = reachable(current)
-    explained = {
-        name: _explained_by(name, evidence, failing, reach)
-        for name, seen in evidence.items()
-        if seen.anything_wrong
-    }
+    explained: dict[str, str | None] = {}
+    perhaps: dict[str, str | None] = {}
+    for name, seen in evidence.items():
+        if seen.anything_wrong:
+            source = _explained_by(name, evidence, failing, reach)
+            # Strain can be what does the harm, unless its own part of the work is seen to be as good as ever.
+            settled = not seen.strained or seen.working == OWN_WORK
+            explained[name], perhaps[name] = (source, None) if settled else (None, source)
 
-    own = {name: _own_deviations(evidence[name], paths, source) for name, source in explained.items()}
+    own = {name: _own_deviations(evidence[name], paths, bool(source)) for name, source in explained.items()}
     firsts = {
         name: min((o.first for o in seen if o.first is not None), default=None) for name, seen in own.items()
     }
@@ -122,7 +140,6 @@ def rank(
             corroboration=len(pointing & available) / len(available) if available else 0.0,
             counter_evidence=_counter_share(seen, source is not None),
         )
-        supporting, counter = _citations(seen, paths, own[name], source is not None)
         candidate = Candidate(
             service=name,
             score=round(
@@ -134,14 +151,18 @@ def rank(
             ),
             terms=terms,
             first=firsts[name],
-            failure_mode=_failure_mode(name, own[name]),
+            failure_mode=_failure_mode(name, seen, own[name]),
             propagated_from=source,
-            supporting=supporting,
-            counter=counter,
+            perhaps_from=perhaps[name],
+            supporting=own[name],
+            counter=tuple(o for o in _everything(seen, paths) if o not in own[name]),
             sources=tuple(sorted(pointing)),
         )
         ranked.append((_strength(own[name]), candidate))
-    ranked.sort(key=lambda item: (-item[1].score, -item[0], item[1].service))
+    # Whoever is explained by somebody else did not fail first, whatever the terms add up to.
+    ranked.sort(
+        key=lambda item: (item[1].propagated_from is not None, -item[1].score, -item[0], item[1].service)
+    )
     return [candidate for _, candidate in ranked]
 
 
@@ -190,6 +211,8 @@ def _by_service(
             continue
         if obs.source == "metric" and obs.signal in RESOURCE | SYMPTOM:
             evidence.setdefault(obs.service, _Evidence()).metrics[obs.signal] = obs
+        elif obs.signal in OWN_WORK and obs.verdict == "healthy":
+            evidence.setdefault(obs.service, _Evidence()).working.add(obs.signal)
         elif obs.signal in OWN_LOGS:
             evidence.setdefault(obs.service, _Evidence()).logs = obs
     return evidence
@@ -221,21 +244,30 @@ def _explained_by(
     name: str, evidence: Mapping[str, _Evidence], failing: set[Path], reach: Mapping[str, set[str]]
 ) -> str | None:
     """The service that accounts for everything wrong with ``name``, or None when nothing else does."""
-    touching = evidence[name].failing
-    if not touching:
+    seen = evidence[name]
+    callers = {caller for caller, callee in seen.failing if callee == name}
+    callees = {callee for caller, callee in seen.failing if caller == name}
+    if name in callers | callees:
+        return None  # its own work fails
+
+    if not seen.failing:
         # Its paths look fine, so a symptom here can only have been passed up from further down.
         downstream = reach.get(name, set()) - {name}
         culprits = {end for path in failing for end in path if path[1] in downstream and end in downstream}
         return min(culprits, key=lambda c: _suspicion(c, evidence), default=None)
 
-    others = {caller if callee == name else callee for caller, callee in touching}
-    if len(others) != 1 or name in others:
-        return None  # several neighbours are affected, or its own work is: the common factor is this service
-    [other] = others
-    outgoing = all(caller == name for caller, _ in touching)
-    theirs, ours = evidence[other].path_health, evidence[name].path_health
-    # On a tie the callee is the suspect: it is the one that was asked to do the work.
-    return other if theirs < ours or (outgoing and theirs == ours) else None
+    def worse(other: str) -> bool:
+        return evidence[other].path_health < seen.path_health
+
+    if len(callers | callees) == 1:
+        [other] = callers | callees
+        # On a tie the callee is the suspect: it is the one that was asked to do the work.
+        tied = evidence[other].path_health == seen.path_health and not callers and not seen.strained
+        return other if worse(other) or tied else None
+    if len(callees) == 1 and not callees & callers:
+        [callee] = callees  # whoever calls it fails because it waits for the one thing it calls in vain
+        return callee if worse(callee) else None
+    return None  # several neighbours are affected: the common factor is this service
 
 
 def _suspicion(name: str, evidence: Mapping[str, _Evidence]) -> tuple[int, float, str]:
@@ -243,19 +275,19 @@ def _suspicion(name: str, evidence: Mapping[str, _Evidence]) -> tuple[int, float
 
 
 def _own_deviations(
-    seen: _Evidence, paths: Mapping[Path, list[Observation]], explained_by: str | None
+    seen: _Evidence, paths: Mapping[Path, list[Observation]], explained: bool
 ) -> tuple[Observation, ...]:
-    """Deviations that count for the service itself: symptoms and paths drop out once explained."""
-    own = [
-        o
-        for o in seen.metrics.values()
-        if o.verdict == "deviating" and (o.signal in RESOURCE or explained_by is None)
-    ]
-    if explained_by is None:
-        own += [o for path in seen.failing for o in paths[path] if o.verdict == "deviating"]
-    if seen.logs is not None and seen.logs.verdict == "deviating":
-        own.append(seen.logs)
-    return tuple(sorted(own, key=_citation_order))
+    """What counts for the service itself: nothing, once another service accounts for all of it."""
+    if explained:
+        return ()
+    return tuple(o for o in _everything(seen, paths) if o.verdict == "deviating")
+
+
+def _everything(seen: _Evidence, paths: Mapping[Path, list[Observation]]) -> list[Observation]:
+    found = [*seen.metrics.values(), *(o for path in seen.failing | seen.healthy for o in paths[path])]
+    if seen.logs is not None:
+        found.append(seen.logs)
+    return sorted(found, key=_citation_order)
 
 
 # --- the four terms ----------------------------------------------------------
@@ -276,17 +308,21 @@ def _pointing_sources(seen: _Evidence, own: Sequence[Observation], explained: bo
 
 
 def _counter_share(seen: _Evidence, explained: bool) -> float:
-    """Average share of healthy signals per source, so ten healthy metrics cannot drown one failing path."""
+    """Average share of healthy signals per source, so ten healthy metrics cannot drown one failing path.
+
+    What another service explains speaks against this one, like a healthy signal does.
+    """
+
+    def clears(o: Observation) -> bool:
+        return explained or o.verdict == "healthy"
+
     shares: list[float] = []
     if seen.metrics:
-        healthy = sum(
-            1 for o in seen.metrics.values() if o.verdict == "healthy" or (explained and o.signal in SYMPTOM)
-        )
-        shares.append(healthy / len(seen.metrics))
+        shares.append(sum(1 for o in seen.metrics.values() if clears(o)) / len(seen.metrics))
     if seen.failing or seen.healthy:
         shares.append(seen.path_health)
     if seen.logs is not None:
-        shares.append(1.0 if seen.logs.verdict == "healthy" else 0.0)
+        shares.append(1.0 if clears(seen.logs) else 0.0)
     return sum(shares) / len(shares) if shares else 0.0
 
 
@@ -297,37 +333,39 @@ def _citation_order(obs: Observation) -> tuple[int, str, str, str]:
     return (obs.first if obs.first is not None else 1 << 62, obs.source, obs.signal, obs.peer or "")
 
 
-def _citations(
-    seen: _Evidence, paths: Mapping[Path, list[Observation]], own: Sequence[Observation], explained: bool
-) -> tuple[tuple[Observation, ...], tuple[Observation, ...]]:
-    everything = [*seen.metrics.values(), *(o for p in seen.failing | seen.healthy for o in paths[p])]
-    if seen.logs is not None:
-        everything.append(seen.logs)
-    supporting = own if not explained else [o for o in everything if o.verdict == "deviating"]
-    counter = [o for o in everything if o.verdict == "healthy"]
-    return tuple(sorted(supporting, key=_citation_order)), tuple(sorted(counter, key=_citation_order))
-
-
 def _strength(own: Sequence[Observation]) -> float:
     """How far the worst metric moved. Only breaks ties between equal scores."""
     ratios = [o.data.get("ratio") or UNBOUNDED_RATIO for o in own if o.source == "metric"]
     return float(max(ratios, default=0.0))
 
 
-def _failure_mode(name: str, own: Sequence[Observation]) -> FailureMode:
+def _broken(deviating: Iterable[Observation]) -> set[Path]:
+    """Edges on which the connection itself failed."""
+    return {
+        (o.peer, o.service)
+        for o in deviating
+        if o.peer is not None
+        and o.service is not None
+        and (
+            o.signal == "address_mismatch"
+            or (o.signal == "call_errors" and o.data.get("failure_kind") == "connection")
+        )
+    }
+
+
+def _failure_mode(name: str, seen: _Evidence, own: Sequence[Observation]) -> FailureMode:
     signals = {o.signal for o in own}
-    unreachable = any(
-        o.service == name
-        and (o.signal == "address_mismatch" or o.data.get("failure_kind") in ("connection", "timeout"))
-        for o in own
-        if o.signal in ("address_mismatch", "call_errors")
-    )
-    if unreachable and "own_errors" not in signals:
-        return "connectivity"
+    outgoing = {path for path in seen.failing | seen.healthy if path[0] == name and path[1] != name}
+    broken = set() if "own_errors" in signals else _broken(own)
+    if any(callee == name for _, callee in broken) or (outgoing and outgoing <= broken):
+        return "connectivity"  # somebody does not get through to it, or it gets through to nobody
     if signals & RESOURCE:
         return "saturation"
-    if signals & {"own_errors", "error_logs", "error_rate", "call_errors"}:
+    if broken:
+        return "connectivity"
+    refused = any(o.signal == "call_errors" and o.data.get("failure_kind") != "timeout" for o in own)
+    if refused or signals & {"own_errors", "error_logs", "error_rate"}:
         return "application_error"
-    if signals & {"latency", "own_latency", "call_latency"}:
-        return "latency"
+    if signals & {"latency", "own_latency", "call_latency", "call_errors"}:
+        return "latency"  # calls that ran out of time included
     return "unknown"

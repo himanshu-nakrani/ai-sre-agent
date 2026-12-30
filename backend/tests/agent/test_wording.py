@@ -10,6 +10,7 @@ from sre_agent.agent.wording import compose
 from sre_agent.domain.observation import Observation
 from sre_agent.domain.report import CutShort, Provenance, Report
 from tests.agent.test_assess import (
+    CHECKOUT_CUT_OFF,
     HEALTHY,
     PAYMENT_ERRORS,
     PAYMENT_UNREACHABLE,
@@ -17,7 +18,7 @@ from tests.agent.test_assess import (
     replaced,
     run,
 )
-from tests.claims import SPEC, change, metric, numbered, obs
+from tests.claims import SPEC, change, edge, metric, numbered, obs
 
 MADE = Provenance(wall_time_ms=1200)
 
@@ -115,6 +116,13 @@ def test_an_unreachable_service_carries_the_caveat_about_missing_spans() -> None
     ) <= set(said.evidence_ids)
 
 
+def test_a_service_that_reaches_nothing_is_not_said_to_be_unreachable() -> None:
+    said = report(CHECKOUT_CUT_OFF)
+    assert (said.suspected_service, said.failure_mode) == ("checkout", "connectivity")
+    assert said.hypothesis.startswith("checkout cannot reach services it calls")
+    assert "be reached" not in said.hypothesis
+
+
 def test_the_runner_up_is_an_alternative_with_a_reason() -> None:
     both = [*PAYMENT_ERRORS, *[o for o in metric("email", ("memory",), at=4) if o.verdict == "deviating"]]
     said = report(both)
@@ -136,6 +144,25 @@ def test_a_service_that_only_passes_the_failure_on_is_no_rival_explanation() -> 
     assert [h.service for h in said.hypotheses] == ["payment"]
     assert any(c.service == "checkout" and c.propagated_from == "payment" for c in said.candidates)
     assert "checkout" in said.hypothesis, "a reader sees the alerting service explained"
+
+
+def test_a_failure_is_followed_all_the_way_up_to_the_alert() -> None:
+    """Payment hangs, checkout gives up on it, and web, where the alert fired, gives up on checkout."""
+    observations = replaced(
+        obs("trace", "call_latency", "payment", "deviating", peer="checkout"),
+        obs("trace", "call_errors", "checkout", "deviating", peer="web", failure_kind="timeout"),
+        obs("metric", "latency", "web", "deviating", ratio=3.0),
+        obs("metric", "latency", "checkout", "deviating", ratio=3.0),
+        edge("checkout", "cart"),
+        edge("checkout", "email"),
+    )
+    said = report(observations)
+    assert {c.service: c.propagated_from for c in said.candidates} == {
+        "payment": None,
+        "checkout": "payment",
+        "web": "checkout",
+    }
+    assert "What is wrong at checkout and web follows from it." in said.hypothesis
 
 
 def test_a_source_that_failed_is_named_as_a_missing_check() -> None:

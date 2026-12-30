@@ -48,6 +48,13 @@ PAYMENT_UNREACHABLE = replaced(
     obs("trace", "address_mismatch", "payment", "deviating", peer="checkout"),
     obs("trace", "unmatched_calls", "payment", "context", peer="checkout"),
 )
+CHECKOUT_CUT_OFF = replaced(
+    *(
+        obs("trace", "call_errors", callee, "deviating", peer="checkout", failure_kind="connection")
+        for callee in ("payment", "cart", "email")
+    )
+)
+CHANGES_UNKNOWN = obs("change", "changes", None, "context", coverage="not_recorded")
 
 
 def run(
@@ -136,6 +143,81 @@ def test_two_services_that_fit_equally_well_name_nobody() -> None:
     assert (found.leader, found.doubt) == (None, "too_close"), "a tie-break is not evidence"
 
 
+SLOW_CART = [
+    obs("metric", "latency", "cart", "deviating", ratio=4.0),
+    obs("trace", "own_latency", "cart", "deviating"),
+]
+BUSY_DATABASE = [obs("metric", s, "email", "deviating", ratio=6.0) for s in ("cpu", "sockets")]  # no spans
+
+
+def test_a_slow_service_is_not_blamed_while_an_unseen_one_ran_out_of_resources() -> None:
+    """Databases rarely write spans. The time spent waiting for them looks like the caller's own."""
+    found = run(replaced(*SLOW_CART, *BUSY_DATABASE))
+    assert (found.leader, found.doubt) == (None, "unseen_suspect")
+    assert [c.service for c in found.contenders] == ["cart", "email"]
+    check = found.next_check
+    assert (check.tool, check.args["services"], check.args["query"]) == ("search_logs", ["cart"], "email")
+
+
+@pytest.mark.parametrize(
+    "but",
+    [
+        pytest.param([obs("trace", "own_latency", "email", "healthy")], id="its own work was seen"),
+        pytest.param([obs("metric", "memory", "cart", "deviating", ratio=9.0)], id="so did the slow one"),
+        pytest.param(
+            [obs("metric", s, "email", "deviating", ratio=6.0, at=3) for s in ("cpu", "sockets")],
+            id="only minutes later",
+        ),
+    ],
+)
+def test_an_unseen_service_is_a_suspect_only_if_it_could_be_the_cause(but: list[Observation]) -> None:
+    about = {(o.signal, o.service) for o in but}
+    database = [o for o in BUSY_DATABASE if (o.signal, o.service) not in about]
+    found = run(replaced(*SLOW_CART, *database, *but))
+    assert found.leader is not None
+    assert found.leader.service == "cart"
+
+
+def test_strain_that_a_dead_dependency_could_have_caused_names_nobody() -> None:
+    """All that fails at checkout leads to payment. Its own work is not measured, so is it busy with that?"""
+    strained = [
+        obs("metric", "cpu", "checkout", "deviating", ratio=4.0),
+        obs("log", "error_logs", "checkout", "deviating"),
+        obs("trace", "call_errors", "payment", "deviating", peer="checkout", failure_kind="connection"),
+        edge("checkout", "email"),
+        edge("checkout", "cart"),
+    ]
+    found = run(replaced(*strained))
+    assert (found.leader, found.doubt) == (None, "cause_or_victim")
+    assert [c.service for c in found.contenders] == ["checkout", "payment"]
+    assert found.next_check.args["services"] == ["checkout", "payment"]
+
+    measured = [obs("trace", signal, "checkout", "healthy") for signal in ("own_errors", "own_latency")]
+    found = run(replaced(*strained, *measured))
+    assert found.leader is not None
+    assert found.leader.service == "payment"
+
+
+def test_a_victim_is_not_a_rival() -> None:
+    """An older trouble elsewhere takes payment's lead in time. Checkout is still only its victim."""
+    found = run(
+        [
+            edge("checkout", "payment", bad=True),
+            *metric("payment"),
+            obs("log", "error_logs", "payment", "healthy"),
+            *metric("cart", ("memory",), at=-9),
+            obs("trace", "own_latency", "cart", "healthy"),
+        ]
+    )
+    assert [(c.service, c.propagated_from) for c in found.ranked] == [
+        ("payment", None),
+        ("cart", None),
+        ("checkout", "payment"),
+    ]
+    assert found.ranked[2].score > found.ranked[0].score
+    assert (found.doubt, [c.service for c in found.contenders]) == (None, ["payment", "cart"])
+
+
 def test_a_source_that_answered_with_nothing_usable_is_not_counted_as_silence() -> None:
     """SPEC §3.3: traces sampled away are as missing as traces that timed out."""
     slow = replaced(*(obs("metric", "latency", s, "deviating", ratio=3.0) for s in ("web", "checkout")))
@@ -147,8 +229,7 @@ def test_a_source_that_answered_with_nothing_usable_is_not_counted_as_silence() 
 
 
 def test_unrecorded_changes_are_neither_a_failed_source_nor_a_reason_to_abstain() -> None:
-    unknown = obs("change", "changes", None, "context", coverage="not_recorded")
-    found = run([*PAYMENT_ERRORS, unknown])
+    found = run([*PAYMENT_ERRORS, CHANGES_UNKNOWN])
     assert (found.silent, found.doubt) == ({}, None)
 
 
@@ -254,18 +335,15 @@ SITUATIONS: dict[str, tuple[list[Observation], tuple[str, ...]]] = {
         (),
     ),
     "application error": (PAYMENT_ERRORS, ()),
-    "changes not recorded": (
-        [*PAYMENT_ERRORS, obs("change", "changes", None, "context", coverage="not_recorded")],
-        (),
-    ),
+    "changes not recorded": ([*PAYMENT_ERRORS, CHANGES_UNKNOWN], ()),
     "change tool down": (PAYMENT_ERRORS, ("list_changes",)),
     "linked change": ([*PAYMENT_ERRORS, change("payment", -2)], ()),
     "unreachable": (PAYMENT_UNREACHABLE, ()),
-    "unreachable, changes not recorded": (
-        [*PAYMENT_UNREACHABLE, obs("change", "changes", None, "context", coverage="not_recorded")],
-        (),
-    ),
+    "unreachable, changes not recorded": ([*PAYMENT_UNREACHABLE, CHANGES_UNKNOWN], ()),
+    "cut off": (CHECKOUT_CUT_OFF, ()),
+    "cut off, changes not recorded": ([*CHECKOUT_CUT_OFF, CHANGES_UNKNOWN], ()),
     "saturation": (replaced(obs("metric", "memory", "cart", "deviating", ratio=9.0)), ()),
+    "an unseen suspect": (replaced(*SLOW_CART, *BUSY_DATABASE), ()),
     "metrics down": (PAYMENT_ERRORS, ("metric_window",)),
     "logs down": (PAYMENT_ERRORS, ("search_logs",)),
 }
@@ -295,14 +373,21 @@ def test_a_diagnosis_without_a_known_change_asks_what_changed() -> None:
 
 
 def test_when_changes_are_not_recorded_it_does_not_ask_for_them_again() -> None:
-    unknown = obs("change", "changes", None, "context", coverage="not_recorded")
-    assert run([*PAYMENT_ERRORS, unknown]).next_check.tool == "search_logs"
-    check = run([*PAYMENT_UNREACHABLE, unknown]).next_check
-    assert (check.tool, check.args["services"], check.args["query"]) == (
-        "search_logs",
-        ["checkout"],
-        "payment",
-    )
+    assert run([*PAYMENT_ERRORS, CHANGES_UNKNOWN]).next_check.tool == "search_logs"
+
+
+def test_a_broken_connection_is_followed_up_where_it_was_noticed() -> None:
+    """The callee knows nothing about calls that never arrived. The caller's log does."""
+    for observations, service, word in (
+        (PAYMENT_UNREACHABLE, "payment", "payment"),
+        (CHECKOUT_CUT_OFF, "checkout", "connection"),
+    ):
+        found = run([*observations, CHANGES_UNKNOWN])
+        assert found.leader is not None
+        assert (found.leader.service, found.leader.failure_mode) == (service, "connectivity")
+        check = found.next_check
+        asked = (check.tool, check.args["services"], check.args["query"])
+        assert asked == ("search_logs", ["checkout"], word)
 
 
 # --- being honest about the data (SRE-03 AC3) --------------------------------
@@ -332,8 +417,7 @@ def test_a_window_that_has_not_finished_yet_says_so_instead_of_calling_data_stal
 
 
 def test_unrecorded_changes_are_a_warning() -> None:
-    unknown = obs("change", "changes", None, "context", coverage="not_recorded")
-    assert unknown.summary in run([*PAYMENT_ERRORS, unknown]).warnings
+    assert CHANGES_UNKNOWN.summary in run([*PAYMENT_ERRORS, CHANGES_UNKNOWN]).warnings
 
 
 def test_a_complete_window_has_no_warnings() -> None:

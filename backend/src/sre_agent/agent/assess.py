@@ -19,7 +19,7 @@ from sre_agent.domain.steps import SOURCE_OF, TOOL_OF, Evidence
 from sre_agent.domain.windows import MARGINS, WindowSpec
 from sre_agent.evidence.words import clock, duration
 
-Doubt = Literal["nothing_deviates", "cause_or_victim", "missing_source", "too_close"]
+Doubt = Literal["nothing_deviates", "cause_or_victim", "unseen_suspect", "missing_source", "too_close"]
 
 ONE_VOTE = WEIGHTS.corroboration / len(SCORING_SOURCES)  # what a score gains when one more source agrees
 DAY = 24 * 3600
@@ -28,6 +28,7 @@ DAY = 24 * 3600
 @dataclass(frozen=True, slots=True)
 class Assessment:
     ranked: tuple[Candidate, ...]
+    contenders: tuple[Candidate, ...]  # the first one, and whoever it could be instead
     doubt: Doubt | None  # why no service is named
     band: Band
     interval: tuple[int | None, int | None]  # of the top candidate's fault; no end while it is going on
@@ -50,21 +51,23 @@ def assess(alert: Alert, inventory: Inventory, evidence: Evidence, *, now: int) 
     silent = _silent_tools(evidence)
     unheard = frozenset(SOURCE_OF[tool] for tool in silent) & SCORING_SOURCES
     ranked = tuple(rank(seen, spec, failed_sources=unheard))
-    doubt = _doubt(ranked, unheard)
+    contenders = _contenders(ranked, spec, unheard)
+    doubt = _doubt(contenders, spec, unheard)
     first_abnormal = _first_abnormal(seen, alert.service)
     changes = [o for o in seen if o.source == "change" and o.service is not None]
     linked = _linked(ranked[0], seen, spec) if doubt is None else ()
     return Assessment(
         ranked=ranked,
+        contenders=contenders,
         doubt=doubt,
-        band=_band(ranked, doubt, unheard),
+        band=_band(contenders, doubt, unheard),
         interval=_interval(ranked[0], first_abnormal) if ranked else (None, None),
         first_abnormal=first_abnormal,
         linked=linked,
         unlinked=tuple(o for o in changes if o not in linked),
         context=tuple(o for o in seen if o.verdict == "context" and o.source != "change"),
         silent=silent,
-        next_check=_next_check(ranked, doubt, linked, silent, seen, spec, inventory),
+        next_check=_next_check(contenders, doubt, linked, silent, seen, spec, inventory),
         warnings=_warnings(evidence, spec, now),
         data_as_of=min((c.data_until for c in evidence.calls if c.data_until is not None), default=None),
     )
@@ -89,17 +92,44 @@ def _silent_tools(evidence: Evidence) -> dict[str, str]:
 # --- naming a service, or not (SRE-03) ---------------------------------------
 
 
-def _doubt(ranked: Sequence[Candidate], unheard: Collection[Source]) -> Doubt | None:
+def _contenders(
+    ranked: Sequence[Candidate], spec: WindowSpec, unheard: Collection[Source]
+) -> tuple[Candidate, ...]:
+    """The leader and its rival. A service that another one explains is nobody's rival."""
     if not ranked:
+        return ()
+    leader, others = ranked[0], [c for c in ranked[1:] if c.propagated_from is None]
+    if leader.perhaps_from is not None:
+        return (leader, *(c for c in ranked[1:] if c.service == leader.perhaps_from))
+    unseen = [c for c in others if "trace" not in unheard and _could_hide_behind(leader, c, spec)]
+    return (leader, *(unseen or others)[:1])
+
+
+def _could_hide_behind(leader: Candidate, other: Candidate, spec: WindowSpec) -> bool:
+    """The leader is slow and nothing else, and a service without any spans ran short in time to cause it."""
+    return (
+        leader.failure_mode == "latency"
+        and other.failure_mode == "saturation"
+        and not any(o.source == "trace" for o in (*other.supporting, *other.counter))
+        and leader.first is not None
+        and other.first is not None
+        and other.first <= leader.first + spec.step
+    )
+
+
+def _doubt(contenders: Sequence[Candidate], spec: WindowSpec, unheard: Collection[Source]) -> Doubt | None:
+    if not contenders:
         return "nothing_deviates"
-    leader = ranked[0]
-    if "trace" in unheard and not _in_its_own_right(leader):
+    leader, *rivals = contenders
+    if leader.perhaps_from or ("trace" in unheard and not _in_its_own_right(leader)):
         return "cause_or_victim"
-    if len(ranked) == 1:
+    if not rivals:
         return None
-    rival = ranked[1]
+    [rival] = rivals
     if "trace" in unheard and not _in_its_own_right(rival):
         return None  # the rival's symptoms may be inherited, the leader's are not
+    if "trace" not in unheard and _could_hide_behind(leader, rival, spec):
+        return "unseen_suspect"
     gap = leader.score - rival.score
     if gap < ONE_VOTE / 2:
         return "too_close"
@@ -111,10 +141,10 @@ def _in_its_own_right(candidate: Candidate) -> bool:
     return any(o.signal not in SYMPTOM for o in candidate.supporting)
 
 
-def _band(ranked: Sequence[Candidate], doubt: Doubt | None, unheard: Collection[Source]) -> Band:
-    if doubt is not None or unheard or len(ranked[0].sources) < 2:
+def _band(contenders: Sequence[Candidate], doubt: Doubt | None, unheard: Collection[Source]) -> Band:
+    if doubt is not None or unheard or len(contenders[0].sources) < 2:
         return "low"
-    gap = ranked[0].score - ranked[1].score if len(ranked) > 1 else 1.0
+    gap = contenders[0].score - contenders[1].score if len(contenders) > 1 else 1.0
     if gap < ONE_VOTE:
         return "low"
     return "high" if gap >= 2 * ONE_VOTE else "medium"
@@ -148,9 +178,7 @@ def _interval(top: Candidate, first_abnormal: int | None) -> tuple[int | None, i
 
 def _linked(leader: Candidate, seen: Sequence[Observation], spec: WindowSpec) -> tuple[Observation, ...]:
     """Changes that an observation ties to the leader. Being recent is not enough."""
-    suspects = {leader.service}
-    if leader.failure_mode == "connectivity":  # then the caller's side of the broken edge can be at fault
-        suspects |= {o.peer for o in leader.supporting if o.service == leader.service and o.peer}
+    suspects = {leader.service, *leader.unreached_by}  # either end of a broken edge can be at fault
     began = leader.first
     linked = []
     for o in seen:
@@ -180,7 +208,7 @@ _ASK_AGAIN: Mapping[Source, str] = {
 
 
 def _next_check(
-    ranked: Sequence[Candidate],
+    contenders: Sequence[Candidate],
     doubt: Doubt | None,
     linked: Sequence[Observation],
     silent: Mapping[str, str],
@@ -189,38 +217,41 @@ def _next_check(
     inventory: Inventory,
 ) -> NextCheck:
     """The one query that would most reduce the uncertainty, narrowed to the services it is about."""
-    contenders = [c.service for c in ranked[:2]] or list(inventory.names)
+    names = [c.service for c in contenders] or list(inventory.names)
     later = spec.end + spec.incident * spec.step
 
     def ask(tool: str, services: Iterable[str], question: str, /, **changed: Any) -> NextCheck:
-        names = list(services)
-        args = {"services": names, "start": spec.start, "end": spec.end, "step_seconds": spec.step}
+        about = list(services)
+        args = {"services": about, "start": spec.start, "end": spec.end, "step_seconds": spec.step}
         return NextCheck(
-            tool=tool, service=names[0] if len(names) == 1 else None, query=question, args=args | changed
+            tool=tool, service=about[0] if len(about) == 1 else None, query=question, args=args | changed
         )
 
-    order: tuple[Source, ...] = ("trace", "metric", "log") if ranked else ("metric", "trace", "log")
+    order: tuple[Source, ...] = ("trace", "metric", "log") if contenders else ("metric", "trace", "log")
     for source in order:
         if TOOL_OF[source] in silent:
-            return ask(TOOL_OF[source], contenders, _ASK_AGAIN[source])
+            return ask(TOOL_OF[source], names, _ASK_AGAIN[source])
     if doubt == "nothing_deviates":
         question = f"Has any service left its baseline by {clock(later)}?"
-        return ask("metric_window", contenders, question, end=later)
+        return ask("metric_window", names, question, end=later)
+    if doubt == "unseen_suspect":
+        slow, unseen = names
+        return ask("search_logs", [slow], f"Does {slow} depend on {unseen} and wait for it?", query=unseen)
     if doubt is not None:
         question = f"Does one of the two keep failing by {clock(later)} while the other recovers?"
-        return ask("trace_sample", contenders, question, end=later)
+        return ask("trace_sample", names, question, end=later)
 
-    leader = ranked[0]
-    name = leader.service
-    callers = sorted({o.peer for o in leader.supporting if o.service == name and o.peer})
-    unreachable = leader.failure_mode == "connectivity" and callers
+    leader = contenders[0]
+    name, callers = leader.service, leader.unreached_by
     recorded = not any(o.source == "change" and o.data.get("coverage") == "not_recorded" for o in seen)
     if recorded and not linked:
-        about = [name, *callers] if unreachable else [name]
+        about = [name, *callers]
         question = f"What was deployed or reconfigured at {' or '.join(about)} in the last 24 h?"
         return ask("list_changes", about, question, start=spec.end - DAY)
-    if unreachable:
+    if callers:
         return ask("search_logs", callers, f"What do the callers log about reaching {name}?", query=name)
+    if leader.failure_mode == "connectivity":
+        return ask("search_logs", [name], f"What does {name} log about its connections?", query="connection")
     if leader.failure_mode == "application_error":
         return ask("search_logs", [name], "What do the failing requests have in common?", query="error")
     question = f"Is {name} still outside its baseline by {clock(later)}, or has it recovered?"

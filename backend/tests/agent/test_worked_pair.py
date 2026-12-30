@@ -9,26 +9,37 @@ import pytest
 from sre_agent.agent.assess import assess
 from sre_agent.agent.collect import default_steps, run_step
 from sre_agent.agent.wording import compose
+from sre_agent.domain.alert import Alert
+from sre_agent.domain.inventory import Inventory
 from sre_agent.domain.report import Provenance, Report
 from sre_agent.domain.steps import Call, Evidence
+from sre_agent.telemetry.backend import TelemetryBackend
+from sre_agent.telemetry.live import OtelDemoSettings, open_otel_demo
 from sre_agent.telemetry.replay import load_case
 from sre_agent.tools.service import ToolService
 from tests.claims import numbered
 from tests.shop import Fault, write_shop
+from tests.telemetry.live import demo
 
 
-async def investigate(folder: Path) -> tuple[Report, Evidence]:
-    case = load_case(folder)
-    tools, spec = ToolService(case.inventory, case.backend), case.alert.window
-    outcomes = [await run_step(tools, s, spec, timeout_s=10) for s in default_steps(spec, case.inventory)]
+async def investigate(
+    alert: Alert, inventory: Inventory, backend: TelemetryBackend, *, now: int
+) -> tuple[Report, Evidence]:
+    tools, spec = ToolService(inventory, backend), alert.window
+    outcomes = [await run_step(tools, s, spec, timeout_s=10) for s in default_steps(spec, inventory)]
     evidence = Evidence(
         calls=tuple(
             Call(o.step.tool, 1, o.step.args, o.status, o.error_code, o.data_until) for o in outcomes
         ),
         observations=numbered([o for outcome in outcomes for o in outcome.observations]),
     )
-    found = assess(case.alert, case.inventory, evidence, now=spec.end + 3600)
+    found = assess(alert, inventory, evidence, now=now)
     return compose(found, provenance=Provenance(wall_time_ms=1)), evidence
+
+
+async def replayed(folder: Path) -> tuple[Report, Evidence]:
+    case = load_case(folder)
+    return await investigate(case.alert, case.inventory, case.backend, now=case.alert.window.end + 3600)
 
 
 @pytest.mark.parametrize(
@@ -41,7 +52,7 @@ async def investigate(folder: Path) -> tuple[Report, Evidence]:
 async def test_each_fault_gets_its_own_explanation(
     tmp_path: Path, fault: Fault, mode: str, says: str
 ) -> None:
-    report, evidence = await investigate(write_shop(tmp_path / "case", fault))
+    report, evidence = await replayed(write_shop(tmp_path / "case", fault))
     assert (report.state, report.suspected_service, report.failure_mode) == ("complete", "payment", mode)
     assert says in report.hypothesis
     signals = {o.signal for o in evidence.observations if o.evidence_id in report.evidence_ids}
@@ -54,5 +65,28 @@ async def test_each_fault_gets_its_own_explanation(
 
 
 async def test_a_healthy_shop_blames_nobody(tmp_path: Path) -> None:
-    report, _ = await investigate(write_shop(tmp_path / "case", None))
+    report, _ = await replayed(write_shop(tmp_path / "case", None))
     assert (report.state, report.suspected_service) == ("insufficient_evidence", None)
+
+
+@pytest.mark.parametrize("cluster", [False, True])
+@pytest.mark.parametrize("late", [90, 3600])
+@pytest.mark.parametrize(
+    ("fault", "mode", "says"),
+    [
+        ("paymentFailure", "application_error", "Invalid token"),
+        ("paymentUnreachable", "connectivity", "payment cannot be reached"),
+    ],
+)
+async def test_the_live_shop_tells_the_two_apart(
+    fault: demo.Fault, mode: str, says: str, late: int, cluster: bool
+) -> None:
+    """Straight after the alert, and an hour later."""
+    now = demo.ALERT.onset + late
+    shop = demo.Demo(fault, cluster=cluster)
+    settings = OtelDemoSettings.model_validate(shop.config)
+    async with open_otel_demo(settings, demo.INVENTORY, transport=shop.transport, clock=lambda: now) as live:
+        report, _ = await investigate(demo.ALERT, demo.INVENTORY, live, now=now)
+
+    assert (report.state, report.suspected_service, report.failure_mode) == ("complete", "payment", mode)
+    assert says in report.hypothesis
