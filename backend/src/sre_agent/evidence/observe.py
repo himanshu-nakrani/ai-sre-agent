@@ -327,7 +327,8 @@ def _more_are_unmatched(path: CallPath, spec: WindowSpec) -> bool:
 
 
 def _service(service: ServiceSpans, spec: WindowSpec, until: int | None) -> list[Observation]:
-    out = [_own_errors(service, spec, until), _own_time(service, spec, until)]
+    errors, time = _own_errors(service, spec, until), _own_time(service, spec, until)
+    out = [errors, time, *_for_some(service, errors.verdict, time.verdict, spec, until)]
     if len(service.versions) > 1:
         notes = list(gaps(service.requests, spec))
         out.append(
@@ -391,6 +392,37 @@ def _own_time(service: ServiceSpans, spec: WindowSpec, until: int | None) -> Obs
         partial=True,
         data={"notes": [why]},
     )
+
+
+def _for_some(
+    service: ServiceSpans,
+    errors: ObservationVerdict,
+    time: ObservationVerdict,
+    spec: WindowSpec,
+    until: int | None,
+) -> list[Observation]:
+    """What a service does badly for a single caller, where its work as a whole looks as good as ever.
+
+    A few slow requests among many do not move a p95, and a few failed ones not the rate.
+    """
+    name, out = service.service, []
+    for use in service.callers:
+        who = use.caller
+        if errors == "healthy" and not any(service.unlinked_failures):
+            found, rates = _failing(use.own_errors, use.judged, use.requests, "requests", spec, until)
+            if found.verdict == "deviating":
+                subject, judged = f"requests from {who} failing inside {name}", service.judged
+                claim = _error_rate(
+                    "own_errors", name, subject, found, rates, service.failures, judged, spec, peer=who
+                )
+                out.append(claim)
+        if time == "healthy":
+            found = _slow(use.own_p95_ms, use.requests, spec, until)
+            if found.verdict == "deviating":
+                subject = f"{name} own processing time for requests from {who}, p95"
+                claim = _compared("trace", "own_latency", name, subject, "ms", found, spec, peer=who)
+                out.append(claim.model_copy(update={"data": _data(found, "ms", use.own_p95_ms)}))
+    return out
 
 
 def _untraced(service: UntracedService, spec: WindowSpec) -> Observation:

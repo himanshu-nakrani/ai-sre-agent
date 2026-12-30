@@ -89,6 +89,16 @@ class VersionUse(_Model):
     last: int
 
 
+class CallerWork(_Model):
+    """What a service did with the requests of one caller."""
+
+    caller: str
+    requests: Counts
+    judged: Counts
+    own_errors: Counts
+    own_p95_ms: Values
+
+
 class ServiceSpans(_Model):
     service: str
     requests: Counts
@@ -99,6 +109,7 @@ class ServiceSpans(_Model):
     own_time_known: bool  # False when too many calls lost their parent span
     calls_made: int
     calls_unlinked: int
+    callers: list[CallerWork]
     failures: list[Failure]
     versions: list[VersionUse]
 

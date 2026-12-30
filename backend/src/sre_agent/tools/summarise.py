@@ -13,6 +13,7 @@ from sre_agent.telemetry.backend import ChangeData, LogData, MetricData, SpanDat
 from sre_agent.telemetry.records import UNITS
 from sre_agent.tools.results import (
     AddressUse,
+    CallerWork,
     CallPath,
     Change,
     ChangeList,
@@ -318,7 +319,7 @@ def _calls(owned: pl.DataFrame, servers: pl.DataFrame) -> pl.DataFrame:
 
 
 def _handled(servers: pl.DataFrame, owned: pl.DataFrame) -> pl.DataFrame:
-    """One row per served request, with its own time, and with the reason if it failed in this service."""
+    """One row per served request: who made it, its own time, and the reason if it failed in this service."""
     requests = servers.select(
         "trace_id",
         pl.col("span_id").alias("owner"),
@@ -362,6 +363,9 @@ def _handled(servers: pl.DataFrame, owned: pl.DataFrame) -> pl.DataFrame:
         .group_by("trace_id", pl.col("owner").alias("span_id"), maintain_order=True)
         .agg(pl.col("inner_failure").first(), pl.col("status_message").first().alias("inner_message"))
     )
+    callers = owned.select(
+        "trace_id", pl.col("span_id").alias("parent_id"), pl.col("service").alias("caller")
+    )
     # That a service calls itself unavailable does not say why. That its time ran out does.
     code = pl.when(pl.col("status_code").is_in(_TIMEOUT_CODES)).then("status_code")
     says_more = pl.col("inner_failure") < pl.col("failure")
@@ -369,6 +373,7 @@ def _handled(servers: pl.DataFrame, owned: pl.DataFrame) -> pl.DataFrame:
     return (
         servers.join(waits, on=["trace_id", "span_id"], how="left")
         .join(inner, on=["trace_id", "span_id"], how="left")
+        .join(callers, on=["trace_id", "parent_id"], how="left")
         .with_columns(
             (pl.col("duration_us") - pl.col("waited_us").fill_null(0)).clip(0).alias("own_us"),
             (pl.col("error") & ~pl.col("excuse").fill_null(False)).alias("started_here"),
@@ -441,27 +446,25 @@ def _services(handled: pl.DataFrame, owned: pl.DataFrame, buckets: int) -> list[
     for row in lost_failures.group_by("service", "bucket").agg(pl.len().alias("n")).iter_rows(named=True):
         strays.setdefault(row["service"], []).append(row)
 
-    grouped = handled.group_by("service", "bucket").agg(
+    counted = (
         pl.len().alias("requests"),
         pl.col("error").count().alias("judged"),
         pl.col("started_here").sum().alias("errors"),
-        _p95(pl.col("own_us")).alias("own"),
     )
+    own_time = _p95(pl.col("own_us")).alias("own")
     rows_by: dict[str, list[dict[str, Any]]] = {}
-    for row in grouped.iter_rows(named=True):
+    for row in handled.group_by("service", "bucket").agg(*counted, own_time).iter_rows(named=True):
         rows_by.setdefault(row["service"], []).append(row)
+    rows_for: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    called = handled.filter(pl.col("caller").is_not_null()).group_by("service", "caller", "bucket")
+    for row in called.agg(*counted, own_time).iter_rows(named=True):
+        rows_for.setdefault(row["service"], {}).setdefault(row["caller"], []).append(row)
 
     versions: dict[str, list[VersionUse]] = {}
     for row in (
         handled.filter(pl.col("version").is_not_null())
         .group_by("service", "version")
-        .agg(
-            pl.len().alias("requests"),
-            pl.col("error").count().alias("judged"),
-            pl.col("started_here").sum().alias("errors"),
-            pl.col("at").min().alias("first"),
-            pl.col("at").max().alias("last"),
-        )
+        .agg(*counted, pl.col("at").min().alias("first"), pl.col("at").max().alias("last"))
         .sort("service", "first", "version")
         .iter_rows(named=True)
     ):
@@ -472,6 +475,16 @@ def _services(handled: pl.DataFrame, owned: pl.DataFrame, buckets: int) -> list[
     for service, rows in sorted(rows_by.items()):
         lost, total = linked.get(service, (0, 0))
         known = lost <= ORPHAN_TOLERANCE * total
+        callers = [
+            CallerWork(
+                caller=caller,
+                requests=_counts(some, "requests", buckets),
+                judged=_counts(some, "judged", buckets),
+                own_errors=_counts(some, "errors", buckets),
+                own_p95_ms=_times(some, "own", buckets) if known else [None] * buckets,
+            )
+            for caller, some in sorted(rows_for.get(service, {}).items())
+        ]
         out.append(
             ServiceSpans(
                 service=service,
@@ -483,6 +496,7 @@ def _services(handled: pl.DataFrame, owned: pl.DataFrame, buckets: int) -> list[
                 own_time_known=known,
                 calls_made=total,
                 calls_unlinked=lost,
+                callers=callers,
                 failures=failures.get((service,), []),
                 versions=versions.get(service, [])[-TOP:],
             )

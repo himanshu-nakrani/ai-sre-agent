@@ -219,6 +219,12 @@ anybody knows, is one only if it says so.
 The failure behind a rise is the one that grew most beyond its usual share of the calls. It need not be the most common
 one: declined cards are always there.
 
+**One caller among many.** A few slow requests do not move a p95, and a few failed ones not a rate. A service whose
+work as a whole looks as good as ever is therefore judged again for each of its callers, and a claim is made only for
+a caller whose requests went wrong. It says whose requests they are, since what is special about them may be the reason.
+Still out of sight is a slowdown that hits fewer than one in twenty requests of a service and of every caller. It shows
+in the example traces only.
+
 A look at one service makes the same claims as a look at all of them. Only the services asked about are reported, with
 the calls that touch them. Whatever else those traces contain is a selection of somebody's traffic, and no rate of it
 would be right.

@@ -207,6 +207,24 @@ def test_an_explained_service_never_comes_before_one_that_is_not() -> None:
     assert explained == sorted(explained)
 
 
+def test_slow_work_for_one_caller_counts_although_the_service_as_a_whole_is_fine() -> None:
+    ranked = rank(
+        [
+            *metric("reco", ("latency",)),
+            *metric("catalog"),
+            *works("reco"),
+            *works("catalog"),
+            obs("trace", "own_latency", "catalog", "deviating", peer="reco"),
+            *[edge(caller, "catalog") for caller in ("web", "shop", "reco")],
+        ],
+        SPEC,
+    )
+    assert (top(ranked), ranked[0].failure_mode) == ("catalog", "latency")
+    assert of("reco", ranked).propagated_from == "catalog"
+    against = {(o.signal, o.verdict, o.peer) for o in ranked[0].counter}
+    assert ("own_latency", "healthy", None) in against, "the reader is told that most requests are fine"
+
+
 def test_a_call_that_took_too_long_is_not_a_failed_connection() -> None:
     late = [*SHOP, edge("web", "checkout"), unreachable("payment", "checkout", kind="timeout")]
     assert (top(rank(late, SPEC)), rank(late, SPEC)[0].failure_mode) == ("payment", "latency")

@@ -538,6 +538,75 @@ def test_a_slow_answer_is_told_from_a_slow_network() -> None:
     assert seen.verdict("own_latency", "cart") == "deviating"
 
 
+def unlucky(
+    *, others: int = 300, ms: float = 5, fails: bool = False, waits: bool = False, lost: int = 0
+) -> Rows:
+    """catalog answers web ``others`` times a minute as ever, and reco 12 times.
+
+    Since the alert reco's requests take ``ms``, which catalog may spend waiting for prices. Or every fourth
+    one of them fails. ``lost`` calls of catalog have no parent span.
+    """
+    rows: Rows = []
+    for t, at, _ in requests(others):
+        rows += [span(t, "root", "web", at=at, ms=9), *served(t, "call", "web", "catalog", at=at, ms=7)]
+    for n, (t, at, bad) in enumerate(requests()):
+        t, took, error = f"reco-{t}", ms if bad else 5, fails and bad and n % 4 == 0
+        inside = {"error": error, "message": "no such product" if error else None}
+        rows.append(span(t, "root", "reco", at=at, ms=took + 4))
+        rows += served(t, "call", "reco", "catalog", at=at, ms=took + 2, error=error, inside=inside)
+        if waits:
+            about = {"parent": "call-served", "kind": "client", "peer": "prices"}
+            rows.append(span(t, "price", "catalog", at=at, ms=took - 1, **about))
+    for n in range(lost):
+        about = {"parent": "gone", "kind": "client", "peer": "prices", "error": True}
+        rows.append(span(f"lost{n}", "price", "catalog", at=1900 + n, ms=1, **about))
+    return rows
+
+
+def test_a_service_that_is_slow_for_one_caller_only_is_seen_to_be_slow() -> None:
+    seen = look(unlucky(ms=2000))
+    assert seen.verdict("own_latency", "catalog") == "healthy", "12 slow requests of 312 do not move a p95"
+    assert seen.verdict("own_latency", "catalog", "reco") == "deviating"
+    assert "requests from reco" in seen.text("own_latency", "catalog", "reco")
+    assert seen.verdict("own_latency", "catalog", "web") == "nothing", "nothing is wrong with these"
+    assert seen.suspects[0] == "catalog"
+
+
+def test_a_service_that_fails_one_caller_only_is_seen_to_fail() -> None:
+    seen = look(unlucky(fails=True))
+    assert seen.verdict("own_errors", "catalog") == "healthy", "3 failed requests of 312 are under 1%"
+    found = seen["own_errors", "reco", "catalog"]
+    assert (found.verdict, found.data["failure_kind"]) == ("deviating", "application")
+    assert "requests from reco" in found.summary
+    assert "no such product" in found.summary
+    assert seen.verdict("own_errors", "catalog", "web") == "nothing", "nothing is wrong with these"
+    assert seen.suspects[0] == "catalog"
+
+
+def test_callers_are_told_apart_only_where_the_whole_does_not_say_it() -> None:
+    seen = look(unlucky(others=12, ms=2000, fails=True))
+    assert seen.verdict("own_latency", "catalog") == seen.verdict("own_errors", "catalog") == "deviating"
+    assert seen.verdict("own_latency", "catalog", "reco") == "nothing"
+    assert seen.verdict("own_errors", "catalog", "reco") == "nothing"
+
+
+def test_waiting_for_somebody_else_is_not_slow_work_for_a_caller() -> None:
+    seen = look(unlucky(ms=2000, waits=True))
+    assert seen.verdict("returned_slowly", "catalog", "reco") == "context"
+    assert seen.verdict("own_latency", "catalog", "reco") == "nothing"
+
+
+def test_what_cannot_be_known_of_the_whole_cannot_be_known_for_a_caller() -> None:
+    rows = unlucky(ms=2000, fails=True, lost=5)
+    [catalog] = [s for s in summary(rows).services if s.service == "catalog"]
+    assert [c.caller for c in catalog.callers] == ["reco", "web"]
+    assert all(ms is None for c in catalog.callers for ms in c.own_p95_ms)
+    seen = look(rows)
+    assert seen.verdict("own_latency", "catalog") == "insufficient"
+    assert seen.verdict("own_latency", "catalog", "reco") == "nothing"
+    assert seen.verdict("own_errors", "catalog", "reco") == "nothing", "a lost call may be why"
+
+
 def test_a_quiet_edge_says_nothing_about_slow_answers() -> None:
     rows = [r for t, at, _ in requests() for r in [span(t, "root", "web", at=at, ms=30)]]
     rows += [r for t, at, _ in requests() for r in served(t, "call", "web", "cart", at=at, ms=20)]
