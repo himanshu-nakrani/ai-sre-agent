@@ -9,7 +9,7 @@ from __future__ import annotations
 from sre_agent.domain.inventory import Inventory
 
 SWITCHES = frozenset({"flagd", "flagd-ui"})
-MENTIONS_SWITCH = r"(?i)flagd|feature.?flag|openfeature|/ofrep/"
+MENTIONS_SWITCH = r"(?i)flagd|flagservice|feature.?flag|openfeature|/ofrep/"
 
 
 class Names:

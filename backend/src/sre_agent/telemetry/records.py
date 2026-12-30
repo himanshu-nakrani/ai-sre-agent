@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 
 import polars as pl
@@ -78,3 +78,12 @@ def conform(frame: pl.DataFrame, schema: pl.Schema) -> pl.DataFrame:
         (pl.col(name) if name in frame.columns else pl.lit(None)).cast(dtype).alias(name)
         for name, dtype in schema.items()
     )
+
+
+def through(spans: pl.DataFrame, services: Sequence[str]) -> pl.DataFrame:
+    """The whole traces in which one of the services was called or wrote a span.
+
+    A service that nobody could reach wrote nothing, so the calls to it count as well.
+    """
+    ours = pl.col("service").is_in(list(services)) | pl.col("peer_service").is_in(list(services))
+    return spans.join(spans.filter(ours).select("trace_id").unique(), on="trace_id", how="semi")

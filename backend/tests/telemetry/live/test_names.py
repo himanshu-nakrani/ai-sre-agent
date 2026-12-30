@@ -46,7 +46,8 @@ def test_the_fault_switches_have_no_name_even_when_the_inventory_lists_them() ->
     [
         "Error: Product Catalog Fail Feature Flag Enabled",
         "feature_flag.evaluation",
-        "featureflag service",
+        "featureflag",
+        "flagservice",
         "resolve boolean flag via flagd.evaluation.v1.Service",
         "OpenFeature hook",
         "POST /ofrep/v1/evaluate/flags/paymentFailure",
