@@ -66,16 +66,29 @@ def test_both_the_relative_margin_and_the_absolute_floor_must_be_exceeded() -> N
 
 
 def test_an_unusable_bucket_breaks_a_run() -> None:
-    result = run([HIGH, HIGH, None, HIGH, HIGH, None, 10, 10, 10, 10])
+    result = run([HIGH, HIGH, None, 10, 10, 10, 10, 10, 10, 10])
     assert result.verdict == "healthy"
     assert result.partial
+
+
+def test_a_fault_seen_through_gaps_is_not_called_healthy() -> None:
+    """Every minute that was measured is bad. There is no unbroken run, and no reason to clear it either."""
+    result = run([HIGH, HIGH, None, HIGH, HIGH, None, HIGH, HIGH, None, HIGH])
+    assert result.verdict == "insufficient"
+    half = run([HIGH, HIGH, None, HIGH, HIGH, None, 10, 10, 10, 10])
+    assert half.verdict == "insufficient"
+
+
+def test_a_rise_in_the_newest_bucket_may_be_the_start_of_something() -> None:
+    assert run([10, 10, 10, 10, 10, 10, 10, 10, HIGH, HIGH]).verdict == "insufficient"
+    assert run([10, 10, 10, 10, 10, 10, 10, 10, HIGH, 10]).verdict == "healthy"
 
 
 def test_a_bucket_with_too_few_samples_is_unusable() -> None:
     values = [*FLAT, *[HIGH] * 10]
     samples = [60] * 30 + [60, 60, 5, 60, 60, 5, 60, 60, 5, 60]
     result = compare(values, samples, SPEC, MARGIN, min_samples=30)
-    assert result.verdict == "healthy"
+    assert result.verdict == "insufficient"
     assert result.incident_buckets == 7
     assert "3 of 10 incident buckets had too few samples" in result.notes
 
@@ -98,8 +111,8 @@ def test_a_short_baseline_is_partial_and_says_how_short() -> None:
 def test_too_little_data_supports_no_claim_either_way() -> None:
     no_baseline = run([HIGH] * 10, baseline=[None] * 26 + [10.0] * 4)
     assert no_baseline.verdict == "insufficient"
-    no_incident = run([10.0, 10.0] + [None] * 8)
-    assert no_incident.verdict == "insufficient", "two buckets cannot show the service is healthy"
+    with_a_gap = run([10.0, None, 10.0] + [None] * 7)
+    assert with_a_gap.verdict == "insufficient", "that is not three minutes in a row"
 
 
 def test_a_sustained_run_counts_even_when_the_window_is_cut_short() -> None:
@@ -124,6 +137,24 @@ def test_a_fresh_alert_is_judged_on_its_newest_buckets() -> None:
     assert result.verdict == "deviating", "no full minute has passed since the alert, but the rise is visible"
     assert result.first == ONSET - 4 * 60
     assert result.partial
+
+
+def test_a_fresh_alert_also_shows_what_is_normal_so_far() -> None:
+    """If only deviations could be seen early on, whoever has the most signals would look the guiltiest."""
+    two_minutes_in = run([10.0, 10.0] + [None] * 8)
+    assert (two_minutes_in.verdict, two_minutes_in.partial) == ("healthy", True)
+    at_once = run([None] * 10, baseline=[*[10.0] * 27, 11.0, 12.0, 13.0])
+    assert (at_once.verdict, at_once.incident, at_once.partial) == ("healthy", 12.0, True)
+    just_rising = run([HIGH] + [None] * 9)
+    assert just_rising.verdict == "insufficient", "one bad minute decides nothing"
+
+
+@pytest.mark.parametrize("newest", [10.0, HIGH])
+def test_data_that_ended_long_before_the_alert_says_nothing_about_it(newest: float) -> None:
+    late = run([None] * 10, baseline=[*[10.0] * 24, *[newest] * 4, None, None])
+    assert late.verdict != "insufficient", "some sources need a few minutes to show the newest data"
+    ended = run([None] * 10, baseline=[*[10.0] * 22, *[newest] * 4, None, None, None, None])
+    assert ended.verdict == "insufficient"
 
 
 @given(level=st.floats(0, 1e12), drop=st.floats(0, 1))
