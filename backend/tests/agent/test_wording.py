@@ -11,6 +11,7 @@ from sre_agent.domain.observation import Observation
 from sre_agent.domain.report import CutShort, Provenance, Report
 from sre_agent.tools.arguments import SearchLogsArguments
 from tests.agent.test_assess import (
+    CHANGES_UNKNOWN,
     CHECKOUT_CUT_OFF,
     HEALTHY,
     PAYMENT_ERRORS,
@@ -178,8 +179,19 @@ def test_an_outside_call_says_nothing_about_a_service_whose_own_work_is_fine() -
 def test_a_service_that_reaches_nothing_is_not_said_to_be_unreachable() -> None:
     said = report(CHECKOUT_CUT_OFF)
     assert (said.suspected_service, said.failure_mode) == ("checkout", "connectivity")
-    assert said.hypothesis.startswith("checkout cannot reach services it calls")
+    assert said.hypothesis.startswith("checkout cannot reach what it depends on: its own connections fail")
     assert "be reached" not in said.hypothesis
+
+
+def test_a_service_that_lost_its_database_is_said_to_have_lost_it() -> None:
+    lost = obs("trace", "own_errors", "payment", "deviating", failure_kind="connection")
+    rest = [o for o in PAYMENT_ERRORS if o.signal != "own_errors"]
+    said = report([*rest, lost, CHANGES_UNKNOWN])
+    assert (said.suspected_service, said.failure_mode) == ("payment", "connectivity")
+    assert said.hypothesis.startswith("payment cannot reach what it depends on: its own connections fail")
+    assert lost.summary in said.hypothesis
+    assert said.next_check is not None
+    assert (said.next_check.tool, said.next_check.args["query"]) == ("search_logs", "connection")
 
 
 def test_the_runner_up_is_an_alternative_with_a_reason() -> None:

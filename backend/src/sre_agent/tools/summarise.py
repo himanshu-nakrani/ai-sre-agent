@@ -19,7 +19,6 @@ from sre_agent.tools.results import (
     Exemplar,
     ExemplarSpan,
     Failure,
-    FailureKind,
     LogSearch,
     LogService,
     LogTemplate,
@@ -50,13 +49,23 @@ _NOISE = r"(?i)grpc\.health\.v1|opentelemetry\.proto\.collector|/_?healthz?\b|/r
 _CONNECTION_CODES = {"14", "UNAVAILABLE", "502", "503"}
 _TIMEOUT_CODES = {"4", "DEADLINE_EXCEEDED", "504"}
 _GAVE_UP = _TIMEOUT_CODES | {"1", "CANCELLED", "408", "499"}
-_CONNECTION = re.compile(
-    r"(?i)connection (refused|reset|closed|error)|no such host|dial tcp|error while dialing|unreachable|"
-    r"econnrefused|enotfound|name resolution|name or service not known|no healthy upstream|failed to connect"
+# Why something failed, the most telling reason first.
+_KINDS = pl.Enum(["connection", "timeout", "application"])
+# How the usual runtimes say that a connection could not be made, or broke.
+_NO_CONNECTION = (
+    r"connection ?(refused|reset|closed|aborted|terminated|error)|(closed|lost) (the )?connection|"
+    r"connection .*could not be established|no connection (could be made|established)|"
+    r"connect(ion)? ?time[ds]? ?out|connect etimedout|failed to connect|not possible to connect|"
+    r"(un|not |n't )able to connect|(can|could)( ?not|n't) connect|econn(refused|reset|aborted)|"
+    r"e(host|net)unreach|(host|network|destination|server|service|peer) (is )?unreachable|no route to host|"
+    r"no such host|unknown ?host|resolve host|(name|dns) (resolution|resolver|lookup)|"
+    r"name or service not known|enotfound|eai_again|nxdomain|socket hang up|broken pipe|"
+    r"dial tcp|error while dialing|no healthy upstream"
 )
+_OUT_OF_TIME = r"deadline.?exceeded|time[ds]?[ -]?out|etimedout"
 _FAILURE_WORDS = (
-    r"(?i)\b(error|exception|failed|failure|fatal|panic|traceback|refused|unavailable|"
-    r"timed ?out|timeout|unhandled|could not|cannot)\b"
+    r"(?i)\b(error|exception|failed|failure|fatal|panic|traceback|refused|unavailable|unable|"
+    r"timed ?out|timeout|unhandled|could not|couldn't|cannot|can't)\b"
 )
 # How the runtimes say that a call to somebody else failed. An exit code or a status that the writer returns
 # itself is not such a call.
@@ -64,10 +73,7 @@ _DEPENDENCY_WORDS = (
     r"(?i)rpc error|unavailable|deadline.?exceeded|status ?= ?statuscode\.|"
     r"code = (cancell?ed|unknown|invalidargument|notfound|alreadyexists|permissiondenied|resourceexhausted|"
     r"failedprecondition|aborted|outofrange|unimplemented|internal|dataloss|unauthenticated)\b|"
-    r"connection (refused|reset|closed|error)|socket hang up|broken pipe|i/o timeout|"
-    r"econnrefused|econnreset|enotfound|etimedout|eai_again|"
-    r"no such host|dial tcp|error while dialing|name or service not known|"
-    r"failed to connect|could not (reach|connect)|\bupstream\b"
+    rf"i/o timeout|etimedout|could not reach|\bupstream\b|{_NO_CONNECTION}"
 )
 _LEVELS = {
     spelling: level
@@ -115,12 +121,18 @@ def mask(text: str) -> str:
     return " ".join(text.split())[:MAX_TEXT]
 
 
-def failure_kind(code: str | None, message: str | None) -> FailureKind:
-    if (code or "") in _TIMEOUT_CODES:
-        return "timeout"
-    if (code or "") in _CONNECTION_CODES or _CONNECTION.search(message or ""):
-        return "connection"
-    return "application"
+def _kind(code: pl.Expr, message: pl.Expr) -> pl.Expr:
+    """Why something failed, by its code if that says it, and by its words otherwise."""
+    return (
+        pl.when(code.is_in(_TIMEOUT_CODES))
+        .then(pl.lit("timeout"))
+        .when(code.is_in(_CONNECTION_CODES) | message.str.contains(f"(?i){_NO_CONNECTION}"))
+        .then(pl.lit("connection"))
+        .when(message.str.contains(f"(?i){_OUT_OF_TIME}"))
+        .then(pl.lit("timeout"))
+        .otherwise(pl.lit("application"))
+        .cast(_KINDS)
+    )
 
 
 # --- metrics -----------------------------------------------------------------
@@ -300,12 +312,13 @@ def _calls(owned: pl.DataFrame, servers: pl.DataFrame) -> pl.DataFrame:
             (waited - served).clip(0).alias("gap_us"),
             passed_up.alias("passed_up"),
             (pl.col("error") & ~passed_up).alias("started_here"),
+            _kind(code, pl.col("status_message")).alias("failure"),
         )
     )
 
 
 def _handled(servers: pl.DataFrame, owned: pl.DataFrame) -> pl.DataFrame:
-    """One row per served request, with its own time and whether its error started in this service."""
+    """One row per served request, with its own time, and with the reason if it failed in this service."""
     requests = servers.select(
         "trace_id",
         pl.col("span_id").alias("owner"),
@@ -313,24 +326,22 @@ def _handled(servers: pl.DataFrame, owned: pl.DataFrame) -> pl.DataFrame:
         (pl.col("start_us") + pl.col("duration_us")).alias("answered_us"),
         pl.col("error").alias("request_failed"),
     )
-    failed = pl.col("error").fill_null(False)
-    # Some calls fail and nothing comes of it: they are retried, or nobody needs the answer. A failed call is
-    # the reason for a failed request only if it names somebody else, and if requests mostly fail along with
-    # it, or at least far more often than when the same call works.
-    same = ("service", "peer_service", "operation")
+    # Some steps fail and nothing comes of it: they are retried, or nobody needs the answer. A failed step is
+    # the reason for a failed request only if requests mostly fail along with it, or at least far more often
+    # than when the same step works.
+    same = ("service", "kind", "target", "operation")
     with_it = pl.col("request_failed").filter(pl.col("error")).mean().over(same)
     without = pl.col("request_failed").filter(~pl.col("error")).mean().over(same)
     matters = ((with_it >= MOSTLY) | (with_it >= 2 * without)).fill_null(False)
+    steps = (
+        owned.with_columns(pl.coalesce("peer_service", "peer_address").alias("target"))
+        .join(requests, on=["trace_id", "owner"], how="inner")
+        .with_columns((pl.col("error").fill_null(False) & matters).alias("harmful"))
+    )
     # Waiting for nobody in particular is the service's own time: there is no other service to look at.
     waits = (
-        owned.filter(
-            (pl.col("kind") == "client")
-            & pl.col("peer_service").is_not_null()
-            & pl.col("owner").is_not_null()
-        )
-        .join(requests, on=["trace_id", "owner"], how="inner")
+        steps.filter((pl.col("kind") == "client") & pl.col("peer_service").is_not_null())
         .with_columns(
-            (failed & matters).alias("excuse"),
             # Nobody waits for what goes on after the answer.
             pl.max_horizontal("start_us", "began_us").alias("from_us"),
             pl.min_horizontal(pl.col("start_us") + pl.col("duration_us"), "answered_us").alias("to_us"),
@@ -341,21 +352,35 @@ def _handled(servers: pl.DataFrame, owned: pl.DataFrame) -> pl.DataFrame:
             (pl.col("to_us") - pl.max_horizontal("from_us", "covered_to")).clip(0).alias("waited_us")
         )
         .group_by("trace_id", pl.col("owner").alias("span_id"))
-        .agg(pl.col("waited_us").sum(), pl.col("excuse").any())
+        .agg(pl.col("waited_us").sum(), pl.col("harmful").any().alias("excuse"))
     )
-    inside = (pl.col("kind") == "internal") | pl.col("peer_service").is_null()
+    # The step that says most about why the request failed: by its reason, and then by having words for it.
     inner = (
-        owned.filter(inside & failed)
-        .group_by("trace_id", pl.col("owner").alias("span_id"))
-        .agg(pl.col("status_message").drop_nulls().first().alias("inner_message"))
+        steps.filter("harmful")
+        .with_columns(_kind(pl.col("status_code"), pl.col("status_message")).alias("inner_failure"))
+        .sort("inner_failure", pl.col("status_message").is_null(), "start_us", "span_id")
+        .group_by("trace_id", pl.col("owner").alias("span_id"), maintain_order=True)
+        .agg(pl.col("inner_failure").first(), pl.col("status_message").first().alias("inner_message"))
     )
+    # That a service calls itself unavailable does not say why. That its time ran out does.
+    code = pl.when(pl.col("status_code").is_in(_TIMEOUT_CODES)).then("status_code")
+    says_more = pl.col("inner_failure") < pl.col("failure")
+    says_the_same = pl.col("inner_failure") == pl.col("failure")
     return (
         servers.join(waits, on=["trace_id", "span_id"], how="left")
         .join(inner, on=["trace_id", "span_id"], how="left")
         .with_columns(
             (pl.col("duration_us") - pl.col("waited_us").fill_null(0)).clip(0).alias("own_us"),
             (pl.col("error") & ~pl.col("excuse").fill_null(False)).alias("started_here"),
-            pl.coalesce("status_message", "inner_message").alias("status_message"),
+            _kind(code, pl.col("status_message")).alias("failure"),
+        )
+        .with_columns(
+            pl.when(says_more).then("inner_failure").otherwise("failure").alias("failure"),
+            pl.coalesce(
+                pl.when(says_more).then("inner_message"),
+                "status_message",
+                pl.when(says_the_same).then("inner_message"),
+            ).alias("status_message"),
         )
     )
 
@@ -492,20 +517,20 @@ def _failures(rows: pl.DataFrame, keys: list[str], buckets: int) -> dict[tuple[s
 
     Kept are the most common ones and those with the worst minute: what broke a moment ago is not yet common.
     """
-    seen: dict[tuple[str, ...], dict[tuple[str | None, str | None], dict[str, Any]]] = {}
+    seen: dict[tuple[str, ...], dict[tuple[str | None, ...], dict[str, Any]]] = {}
     grouped = (
         rows.filter(pl.col("started_here"))
-        .group_by(*keys, "status_code", "status_message", "bucket")
+        .group_by(*keys, "failure", "status_code", "status_message", "bucket")
         .agg(pl.len().alias("count"), pl.col("at").min().alias("first"), pl.col("at").max().alias("last"))
-        .sort(*keys, "first", "status_code", "status_message", nulls_last=True)
+        .sort(*keys, "first", "failure", "status_code", "status_message", nulls_last=True)
     )
     for row in grouped.iter_rows(named=True):
         message = row["status_message"]
         group = seen.setdefault(tuple(row[k] for k in keys), {})
         slot = group.setdefault(
-            (row["status_code"], mask(message) if message else None),
+            (row["failure"], row["status_code"], mask(message) if message else None),
             {
-                "kind": failure_kind(row["status_code"], message),
+                "kind": row["failure"],
                 "code": row["status_code"],
                 "message": message[:MAX_TEXT] if message else None,
                 "count": 0,

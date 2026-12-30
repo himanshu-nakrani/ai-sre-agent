@@ -192,6 +192,85 @@ def test_a_failed_call_to_nobody_in_particular_is_the_services_own_failure() -> 
     assert "connection refused" in seen.text("own_errors", "cart")
 
 
+REFUSED = "dial tcp 10.0.0.7:5432: connect: connection refused"
+NO_REDIS = "Can't access cart storage. System.ApplicationException: Wasn't able to connect to redis"
+NO_ORDER = {"code": "13", "message": "no order"}
+ALWAYS_DOWN = {"operation": "GET", "message": REFUSED, "always": True}
+
+
+def broken(answer: dict[str, Any], *inside: dict[str, Any]) -> Rows:
+    """checkout fails requests with this answer since the alert. In each request it takes these steps in turn.
+
+    A step fails along with the request, or ``always``.
+    """
+    rows: Rows = []
+    for t, at, bad in requests():
+        rows.append(span(t, "root", "checkout", at=at, ms=40, error=bad, **(answer if bad else {})))
+        for i, step in enumerate(inside):
+            about: dict[str, Any] = {"kind": "client", "operation": "SELECT"} | step
+            fails = about.pop("always", False) or bad
+            told = about if fails else {k: v for k, v in about.items() if k not in ("code", "message")}
+            rows.append(
+                span(t, f"step{i}", "checkout", parent="root", at=at + i / 100, ms=5, error=fails, **told)
+            )
+    return rows
+
+
+@pytest.mark.parametrize(
+    ("rows", "kind", "quoted"),
+    [
+        # What failed inside a request says more than what the service answered.
+        (broken(NO_ORDER, {"message": REFUSED}), "connection", REFUSED),
+        (broken({"code": "4", "message": "too late"}, {"message": REFUSED}), "connection", REFUSED),
+        (broken({"code": "13"}, {"code": "UNAVAILABLE"}), "connection", "code 13"),
+        (broken(NO_ORDER, {"code": "14"}), "connection", "no order"),
+        (broken({"code": "13"}, {"message": "query timed out"}), "timeout", "query timed out"),
+        (broken({"code": "13"}, {"message": "duplicate key"}), "application", "duplicate key"),
+        (broken(NO_ORDER, {"message": "duplicate key"}), "application", "no order"),
+        # Of several failures the most telling one counts, whichever came first, and with it its message.
+        (
+            broken(NO_ORDER, {"kind": "internal", "message": "no"}, {"message": REFUSED}),
+            "connection",
+            REFUSED,
+        ),
+        (broken(NO_ORDER, {"message": REFUSED}, {"message": "socket hang up"}), "connection", REFUSED),
+        (broken(NO_ORDER, {"code": "14"}, {"message": REFUSED}), "connection", REFUSED),
+        (broken(NO_ORDER, {"code": "14"}, {"message": "duplicate key"}), "connection", "no order"),
+        # Its own words count when nothing inside was recorded.
+        (broken({"code": "9", "message": NO_REDIS}), "connection", NO_REDIS),
+        (broken({"code": "4"}), "timeout", "code 4"),
+        (broken({"code": "4"}, {"message": "duplicate key"}), "timeout", "code 4"),
+        # That a service calls itself unavailable does not say why.
+        (broken({"code": "14"}), "application", "code 14"),
+        (broken({"code": "503", "message": "too many requests in the queue"}), "application", "queue"),
+        # A step that fails in every request, before the alert as well, is not why requests fail now.
+        (broken(NO_ORDER, ALWAYS_DOWN), "application", "no order"),
+        (broken({"code": "13"}, ALWAYS_DOWN), "application", "code 13"),
+    ],
+)
+def test_why_a_service_fails_its_own_requests(rows: Rows, kind: str, quoted: str) -> None:
+    found = look(rows)["own_errors", "", "checkout"]
+    assert (found.verdict, found.data["failure_kind"]) == ("deviating", kind)
+    assert quoted in found.summary
+    for other in {REFUSED, "duplicate key"} - {quoted}:
+        assert other not in found.summary
+
+
+@pytest.mark.parametrize(
+    ("cache", "database"),
+    [
+        ({}, {}),
+        ({"address": "cache:6379"}, {"operation": "GET", "address": "orders-db:5432"}),
+        ({}, {"operation": "GET", "kind": "internal"}),
+    ],
+)
+def test_what_fails_all_the_time_is_told_apart_from_what_fails_now(
+    cache: dict[str, Any], database: dict[str, Any]
+) -> None:
+    rows = broken(NO_ORDER, ALWAYS_DOWN | cache, {"message": "duplicate key"} | database)
+    assert look(rows)["own_errors", "", "checkout"].data["failure_kind"] == "application"
+
+
 def outside(*, ms: float = 40, fails: bool = False, address: str | None = "cards.example.com:443") -> Rows:
     """checkout asks somebody who is no service of ours, and that changes at the alert."""
     rows: Rows = []

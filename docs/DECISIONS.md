@@ -128,8 +128,9 @@ The four terms are the spec's. Each is in [0, 1]:
   service's own processing. An edge fails when time or errors arise *on the edge*; errors passed up from a callee are
   counted where they started.
 - **corroboration**: share of available sources that point at the service. Metrics do when any signal of its own
-  deviates, logs when its own error lines rise, traces when at least half of its measured paths fail. A source that
-  failed is not counted as silent.
+  deviates, logs when its own error lines rise, traces when its own processing fails or at least half of its measured
+  paths do. A failing edge has two ends, so a single one points at neither. A source that failed is not counted as
+  silent.
 - **counter_evidence**: healthy share of the service's signals, averaged per source, so ten healthy metrics cannot
   drown out one failing path.
 
@@ -169,9 +170,9 @@ deviates after the change, or errors carry only the new version (SRE-02 AC4).
 
 | Mode | When |
 |---|---|
-| `connectivity` | callers cannot connect to it, or it cannot connect to anything it calls, while its own processing works |
+| `connectivity` | callers cannot connect to it, or it cannot connect to any service it calls. Not if its own processing fails for another reason |
 | `saturation` | CPU, memory, disk I/O or sockets left the baseline |
-| `connectivity` | it cannot connect to some of the services it calls, while its own processing works |
+| `connectivity` | it cannot connect to some of the services it calls, with the same exception, or to something that is no service of the inventory, such as its database |
 | `application_error` | its requests, its calls or its log lines report errors |
 | `latency` | only time left the baseline. A call that ran out of time belongs here |
 
@@ -202,6 +203,13 @@ database or a card network is then reported in a claim of its own, `outside_call
 operation if no address was recorded. The claim is context and never scores. When the leading service's own work went
 wrong and such calls went wrong no later, the report says that the cause may lie outside the inventory, cites the
 claim, and proposes to search that service's log lines for the host.
+
+**Why something failed** is one of three: no connection, out of time, or an answer of the application. The status code
+decides if it says so, and otherwise the words of the message (`ECONNREFUSED`, `Unable to connect`, `Read timed out`).
+When a request fails inside a service, what failed while it was being worked on counts for more than what the service
+answered, because `no order placed` may hide a refused connection to the database. That holds only for steps that
+requests mostly fail along with, by the same rule as for calls to named services. A service that answers `UNAVAILABLE`
+does not say why, so that code counts for a call and not for a service's own answer.
 
 Log lines are told apart by their words. One that reports a failed call, in the words of the usual runtimes
 (`rpc error`, `ECONNRESET`, `no healthy upstream`), speaks about somebody else. An exit code, or a status that the

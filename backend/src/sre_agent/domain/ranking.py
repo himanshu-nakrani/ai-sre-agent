@@ -133,7 +133,7 @@ def rank(
     ranked: list[tuple[float, Candidate]] = []
     for name, source in explained.items():
         seen = evidence[name]
-        pointing = _pointing_sources(seen, own[name], source is not None)
+        pointing = _pointing_sources(name, seen, own[name], source is not None)
         terms = Terms(
             earliness=_earliness(firsts[name], earliest, spec),
             path_coverage=len(seen.failing) / len(failing) if failing else 0.0,
@@ -299,10 +299,12 @@ def _earliness(first: int | None, earliest: int | None, spec: WindowSpec) -> flo
     return max(0.0, 1 - (first - earliest) / (spec.incident * spec.step))
 
 
-def _pointing_sources(seen: _Evidence, own: Sequence[Observation], explained: bool) -> set[Source]:
+def _pointing_sources(name: str, seen: _Evidence, own: Sequence[Observation], explained: bool) -> set[Source]:
     pointing: set[Source] = {o.source for o in own if o.source != "trace"}
-    # A failing edge implicates both ends, so traces point here only if most of its paths fail.
-    if not explained and seen.failing and 1 - seen.path_health >= MAJORITY:
+    # A failing edge implicates both ends, so it takes most of the paths to point at one of them. Work that a
+    # service does by itself implicates nobody else.
+    itself = (name, name) in seen.failing
+    if not explained and seen.failing and (itself or 1 - seen.path_health >= MAJORITY):
         pointing.add("trace")
     return pointing
 
@@ -356,12 +358,14 @@ def _broken(deviating: Iterable[Observation]) -> set[Path]:
 def _failure_mode(name: str, seen: _Evidence, own: Sequence[Observation]) -> FailureMode:
     signals = {o.signal for o in own}
     outgoing = {path for path in seen.failing | seen.healthy if path[0] == name and path[1] != name}
-    broken = set() if "own_errors" in signals else _broken(own)
+    # Its own requests fail as well: because it cannot connect to something without a name, or by itself.
+    cut_off = any(o.signal == "own_errors" and o.data.get("failure_kind") == "connection" for o in own)
+    broken = _broken(own) if cut_off or "own_errors" not in signals else set()
     if any(callee == name for _, callee in broken) or (outgoing and outgoing <= broken):
         return "connectivity"  # somebody does not get through to it, or it gets through to nobody
     if signals & RESOURCE:
         return "saturation"
-    if broken:
+    if broken or cut_off:
         return "connectivity"
     refused = any(o.signal == "call_errors" and o.data.get("failure_kind") != "timeout" for o in own)
     if refused or signals & {"own_errors", "error_logs", "error_rate"}:

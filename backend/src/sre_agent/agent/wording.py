@@ -32,7 +32,7 @@ _SAYS: Mapping[FailureMode, str] = {
     "unknown": "its own signals left their baseline",
 }
 _TELLING: Mapping[FailureMode, tuple[str, ...]] = {
-    "connectivity": ("call_errors", "address_mismatch"),
+    "connectivity": ("call_errors", "address_mismatch", "own_errors"),
     "saturation": ("cpu", "memory", "disk_io", "sockets"),
     "application_error": ("own_errors", "error_logs", "call_errors", "error_rate"),
     "latency": ("own_latency", "call_latency", "latency"),
@@ -197,14 +197,14 @@ def _states(candidate: Candidate, since: int | None, *, first: bool = False) -> 
     if candidate.unreached_by:
         claim = "cannot be reached"  # which says nothing about the service itself
     elif candidate.failure_mode == "connectivity":
-        claim = "cannot reach services it calls"
+        claim = "cannot reach what it depends on"
     details = " ".join(o.summary for o in _most_telling(candidate))
     return f"{candidate.service} {claim}: {_symptom(candidate)}, from {clock(since)}. {details}"
 
 
 def _symptom(candidate: Candidate) -> str:
     if candidate.failure_mode == "connectivity" and not candidate.unreached_by:
-        return "its connections to them fail"
+        return "its own connections fail"
     return _SAYS[candidate.failure_mode]
 
 

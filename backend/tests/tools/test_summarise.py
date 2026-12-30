@@ -177,6 +177,58 @@ def test_a_client_error_the_server_never_saw_started_on_the_edge() -> None:
     assert service(result, "checkout").own_errors == [0, 0, 0]
 
 
+@pytest.mark.parametrize(
+    ("message", "kind"),
+    [
+        ("connect ETIMEDOUT 10.0.0.1:443", "connection"),
+        ("Connection timed out", "connection"),
+        ("ConnectTimeout: HTTPConnectionPool(host='payment', port=80)", "connection"),
+        ("It was not possible to connect to the redis server(s)", "connection"),
+        ("Unable to connect to the remote server", "connection"),
+        ("couldn't connect to server", "connection"),
+        ("read ECONNRESET", "connection"),
+        ("socket hang up", "connection"),
+        ("getaddrinfo EAI_AGAIN payment", "connection"),
+        ("connect EHOSTUNREACH 10.0.0.1:443", "connection"),
+        ("dial tcp 10.0.0.1:443: i/o timeout", "connection"),
+        ("java.net.UnknownHostException: payment", "connection"),
+        ("cURL error 6: Could not resolve host: payment", "connection"),
+        ("DNS resolution failed for payment:50051", "connection"),
+        ("('Connection aborted.', RemoteDisconnected('Remote end closed connection'))", "connection"),
+        ("ConnectionRefusedError", "connection"),
+        ("Lost connection to MySQL server during query", "connection"),
+        ("Connection terminated unexpectedly", "connection"),
+        ("Connection to node -1 (kafka/10.0.0.1:9092) could not be established", "connection"),
+        ("Read timed out. (read timeout=5)", "timeout"),
+        ("context deadline exceeded", "timeout"),
+        ("the operation was aborted due to timeout", "timeout"),
+        ("Timeout while waiting for the reply", "timeout"),
+        ("internal error: entered unreachable code", "application"),
+        ("card declined", "application"),
+        ("the connection string is invalid", "application"),
+        ("host is not allowed to order", "application"),
+        (None, "application"),
+    ],
+)
+def test_a_failed_call_without_a_code_is_told_apart_by_its_words(message: str | None, kind: str) -> None:
+    call = {"kind": "client", "peer": "payment", "error": True, "message": message}
+    edge = path(
+        trace_sample(span("t", "a", "web"), span("t", "b", "web", parent="a", **call)), "web", "payment"
+    )
+    assert [f.kind for f in edge.failures] == [kind]
+
+
+def test_failures_that_read_the_same_are_kept_apart_by_their_reason() -> None:
+    failed = {"error": True, "code": "13"}
+    result = trace_sample(
+        span("t1", "a", "checkout", **failed),
+        span("t1", "b", "checkout", parent="a", kind="client", error=True, code="14"),
+        span("t2", "a", "checkout", **failed),
+    )
+    failures = service(result, "checkout").failures
+    assert sorted((f.kind, f.code) for f in failures) == [("application", "13"), ("connection", "13")]
+
+
 def test_an_untraced_callee_is_marked_so_missing_spans_mean_nothing() -> None:
     result = trace_sample(
         span("t", "a", "web"),
@@ -280,12 +332,20 @@ def test_a_missing_level_falls_back_to_the_message() -> None:
 
 
 @pytest.mark.parametrize(
+    "message", ["Unable to open the ledger", "can't read the price list", "Couldn't parse the order"]
+)
+def test_a_warning_counts_as_a_failure_when_it_says_so(message: str) -> None:
+    assert log_service(log_search(log("payment", message, level="warn")), "payment").own_failures == [1, 0, 0]
+
+
+@pytest.mark.parametrize(
     "message",
     [
         "worker exited with code = 139 (segmentation fault)",
         "process failed, exit code = 1",
         "returning grpc.StatusCode.INTERNAL: assertion failed in ChargeCard",
         "failed to parse upstream_id field: invalid literal",
+        "internal error: entered unreachable code",
     ],
 )
 def test_a_failure_that_only_sounds_like_a_failed_call_is_the_writers_own(message: str) -> None:
@@ -308,6 +368,12 @@ def test_a_failure_that_only_sounds_like_a_failed_call_is_the_writers_own(messag
         "getaddrinfo EAI_AGAIN payment",
         "read tcp 10.0.0.1:443: i/o timeout",
         "upstream request timeout",
+        "Could not reach the payment service",
+        "Wasn't able to connect to redis",
+        "It was not possible to connect to the redis server(s)",
+        "connect ETIMEDOUT 10.0.0.1:443",
+        "Connection timed out",
+        "no route to host",
     ],
 )
 def test_a_failed_call_is_recognised_in_the_words_of_every_runtime(message: str) -> None:

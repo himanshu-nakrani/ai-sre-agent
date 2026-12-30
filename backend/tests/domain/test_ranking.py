@@ -237,6 +237,40 @@ def test_a_service_that_reaches_only_some_of_its_callees_may_be_out_of_sockets()
     assert (top(busy), busy[0].failure_mode) == ("checkout", "saturation")
 
 
+def test_a_service_that_cannot_reach_something_without_a_name_has_a_connectivity_fault() -> None:
+    """Its database is no service of the inventory, so the failed connections show inside its own requests."""
+
+    def cart(kind: str, *more: Observation) -> Candidate:
+        own = obs("trace", "own_errors", "cart", "deviating", failure_kind=kind)
+        ranked = rank([own, edge("web", "cart"), *more], SPEC)
+        assert top(ranked) == "cart"
+        return ranked[0]
+
+    assert cart("connection").failure_mode == "connectivity"
+    assert cart("connection").unreached_by == (), "its callers do get through to it"
+    assert cart("connection", *metric("cart", ("sockets",))).failure_mode == "saturation"
+    assert cart("application").failure_mode == "application_error"
+    assert cart("timeout").failure_mode == "application_error"
+    cut_off = unreachable("payment", "cart")
+    assert cart("connection", cut_off).failure_mode == "connectivity"
+    strained = metric("cart", ("sockets",))
+    assert cart("connection", cut_off, *strained).failure_mode == "connectivity", "it gets through to nobody"
+    assert cart("application", cut_off).failure_mode == "application_error", "it is broken itself"
+
+
+def test_failing_at_ones_own_work_points_at_nobody_else_however_many_neighbours_are_fine() -> None:
+    neighbours = [
+        *[edge("checkout", callee) for callee in ("cart", "currency", "email")],
+        edge("web", "cart"),
+    ]
+    itself = obs("trace", "own_errors", "checkout", "deviating", failure_kind="application")
+    [found] = rank([*neighbours, edge("web", "checkout"), itself], SPEC)
+    assert (found.service, found.sources) == ("checkout", ("trace",))
+    calls = [edge("web", callee) for callee in ("ad", "currency", "email", "shipping")]
+    ends = rank([*neighbours, *calls, edge("web", "checkout", bad=True)], SPEC)
+    assert (top(ends), of("checkout", ends).sources) == ("checkout", ()), "one failing call has two ends"
+
+
 def test_a_dependency_log_line_never_corroborates_its_writer() -> None:
     base = [obs("trace", "call_errors", "email", "deviating", peer="checkout"), edge("checkout", "cart")]
     with_log = [*base, obs("log", "dependency_logs", "checkout", "deviating")]
