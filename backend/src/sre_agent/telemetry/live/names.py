@@ -6,6 +6,8 @@ sees one has been told the answer, so nothing about them leaves this package.
 
 from __future__ import annotations
 
+from collections.abc import Collection
+
 from sre_agent.domain.inventory import Inventory
 
 SWITCHES = frozenset({"flagd", "flagd-ui"})
@@ -27,6 +29,11 @@ class Names:
         if not name or name.strip().lower() in SWITCHES:
             return None
         return self._inventory.resolve(name)
+
+    def spellings(self, services: Collection[str]) -> list[str]:
+        """Everything these services may be called, for a source that has to be told what to look for."""
+        asked = (service for service in self._inventory.services if service.name in services)
+        return [name for service in asked for name in (service.name, *service.aliases)]
 
     def reached_at(self, address: str | None) -> str | None:
         """The service that is expected at ``host:port``."""

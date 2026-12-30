@@ -18,12 +18,11 @@ import polars as pl
 
 from sre_agent.telemetry.backend import SpanData
 from sre_agent.telemetry.live.names import MENTIONS_SWITCH, Names
-from sre_agent.telemetry.live.source import Answer, Refusal, Source, each
+from sre_agent.telemetry.live.source import SETTLE_S, Answer, Refusal, Source, each
 from sre_agent.telemetry.records import SPANS, conform, through
 
 US = 1_000_000
 STEP = 60
-SETTLE_S = 30  # the spans of a trace arrive seconds apart, and half a trace looks like calls nobody answered
 MAX_TRACES = 200  # per minute; the demo shop makes about a hundred
 
 # Kafka's consumers do their work on their own time, so each message is a request of its own. What a producer

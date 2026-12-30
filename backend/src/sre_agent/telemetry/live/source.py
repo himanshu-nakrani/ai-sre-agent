@@ -31,6 +31,7 @@ CONNECT_TIMEOUT_S = 3.0
 READ_TIMEOUT_S = 8.0  # below the tool's own limit, so that the record names the source that was slow
 MAX_BODY = 64 * 2**20
 AT_ONCE = 4
+SETTLE_S = 30  # what is newer may not have arrived in full, and half a minute looks like a drop
 
 
 def _without_credentials(url: HttpUrl) -> HttpUrl:

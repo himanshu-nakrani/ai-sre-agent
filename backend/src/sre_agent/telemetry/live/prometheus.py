@@ -18,13 +18,12 @@ import polars as pl
 
 from sre_agent.telemetry.backend import MetricData
 from sre_agent.telemetry.live.names import Names
-from sre_agent.telemetry.live.source import READ_TIMEOUT_S, Answer, Source, each
+from sre_agent.telemetry.live.source import READ_TIMEOUT_S, SETTLE_S, Answer, Source, each
 from sre_agent.telemetry.records import METRICS
 
 log = logging.getLogger(__name__)
 
 STEP = 60
-SETTLE_S = 30  # the newest minute may not have arrived in full, and half a minute looks like a drop
 MIN_REQUESTS = 10  # below this, a minute's error rate or p95 is one or two unlucky requests
 
 _SERVED = '{span_kind="SPAN_KIND_SERVER"}[1m] anchored'

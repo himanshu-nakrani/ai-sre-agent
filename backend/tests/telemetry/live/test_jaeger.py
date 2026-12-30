@@ -12,6 +12,7 @@ from sre_agent.telemetry.backend import SourceUnavailable, SpanData
 from sre_agent.telemetry.live import jaeger as module
 from sre_agent.telemetry.live.jaeger import Jaeger
 from sre_agent.telemetry.live.names import Names
+from sre_agent.telemetry.live.source import SETTLE_S
 from tests.telemetry.live.otlp import CLIENT, CONSUMER, ERROR, INTERNAL, OK, PRODUCER, SERVER, answer, span
 from tests.telemetry.live.sources import SHOP, START, Fake, always, at
 
@@ -95,7 +96,7 @@ async def test_each_minute_is_asked_for_whole_traces() -> None:
 
 async def test_a_trace_that_is_still_being_written_is_not_read() -> None:
     fake = Fake(always(NOTHING))
-    await read(fake, minutes=10, now=START + 90 + module.SETTLE_S)
+    await read(fake, minutes=10, now=START + 90 + SETTLE_S)
     assert [one["query.startTimeMax"][11:19] for one in fake.asked] == ["22:15:00", "22:15:30"]
 
 
