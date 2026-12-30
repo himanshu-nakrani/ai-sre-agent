@@ -64,7 +64,7 @@ CHANGES = pl.Schema(
     {
         "at": pl.Int64(),
         "service": pl.String(),
-        "kind": pl.String(),  # deploy | config | scale
+        "kind": pl.String(),  # deploy | config | restart | scale
         "summary": pl.String(),
         "version": pl.String(),
         "change_id": pl.String(),

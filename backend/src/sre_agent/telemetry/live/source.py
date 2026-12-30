@@ -9,7 +9,8 @@ from __future__ import annotations
 import asyncio
 import os
 import ssl
-from collections.abc import Coroutine, Iterable
+from collections.abc import AsyncIterator, Coroutine, Iterable
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any, Self
 
@@ -155,11 +156,17 @@ def _trust(ca_file: Path) -> ssl.SSLContext:
     return context
 
 
-async def each[T](work: Iterable[Coroutine[Any, Any, T]]) -> list[T]:
-    """Wait for all of it. The first failure stops the rest and is raised as it is."""
+@asynccontextmanager
+async def together() -> AsyncIterator[asyncio.TaskGroup]:
+    """Waits for the tasks started in it. The first failure stops the rest and is raised as it is."""
     try:
         async with asyncio.TaskGroup() as group:
-            tasks = [group.create_task(w) for w in work]
+            yield group
     except ExceptionGroup as e:
         raise e.exceptions[0] from None
+
+
+async def each[T](work: Iterable[Coroutine[Any, Any, T]]) -> list[T]:
+    async with together() as group:
+        tasks = [group.create_task(w) for w in work]
     return [task.result() for task in tasks]
