@@ -1,12 +1,15 @@
 """SPEC §11.1: the agent sees telemetry and nothing that gives the answer away."""
 
 import json
+import traceback
+import zipfile
 from pathlib import Path
 
 import polars as pl
 import pytest
 
 from sre_agent.evals.export import (
+    ExportError,
     LeakError,
     alert_onset,
     canonical_logs,
@@ -54,6 +57,14 @@ def test_no_blind_file_names_the_fault_the_archive_path_or_the_injection_time(ex
             assert word not in case
         alert = json.loads(case)["alert"]
         assert not any(fault in json.dumps(alert) for fault in FAULTS)
+
+
+def test_no_text_in_the_telemetry_names_the_fault_or_the_injection_time(exported: Path) -> None:
+    for ref in cases("dev"):
+        words = [ref.archive_dir, f"{ref.service}_{ref.fault}", str(archive.INJECT)]
+        for file in (exported / "blind" / "dev" / ref.case_id).glob("*.parquet"):
+            for column in pl.read_parquet(file).select(pl.col(pl.String)):
+                assert not column.str.contains_any(words).any(), (file.name, column.name)
 
 
 def test_the_alert_is_the_same_for_every_case_except_when_it_fired(exported: Path) -> None:
@@ -107,6 +118,66 @@ def test_telemetry_that_names_the_experiment_stops_the_export(tmp_path: Path) ->
         export_split(source, tmp_path / "out", "dev", guard=Guard(tmp_path), expected_md5=None)
 
 
+def rebuilt(source: Path, changes: dict[str, str | None]) -> Path:
+    """The same archive with some members replaced, or left out."""
+    changed = source.with_name("changed.zip")
+    with zipfile.ZipFile(source) as old, zipfile.ZipFile(changed, "w") as new:
+        for name in old.namelist():
+            if (text := changes.get(name, old.read(name).decode())) is not None:
+                new.writestr(name, text)
+    return changed
+
+
+def test_a_file_that_cannot_be_read_is_named_without_giving_the_answer_away(tmp_path: Path) -> None:
+    """All of them at once, so nobody has to export sixty cases again for each one."""
+    source = archive.build(tmp_path / "a.zip", refs=cases("dev"))
+    absent, narrow, undated, odd = cases("dev")[:4]
+    changed = rebuilt(
+        source,
+        {
+            f"{absent.archive_dir}/traces.csv": None,
+            f"{narrow.archive_dir}/logs.csv": "time,timestamp\n0,1\n",
+            f"{undated.archive_dir}/inject_time.txt": "soon",
+            f"{odd.archive_dir}/traces.csv": archive.TRACES.format(ms=1, us=1).replace("14.0", "UNAVAILABLE"),
+        },
+    )
+    with pytest.raises(ExportError) as caught:
+        export_split(changed, tmp_path / "out", "dev", guard=Guard(tmp_path), expected_md5=None)
+    said = "".join(traceback.format_exception(caught.value))
+    for ref, file in (
+        (absent, "traces.csv"),
+        (narrow, "logs.csv"),
+        (undated, "inject_time.txt"),
+        (odd, "traces.csv"),
+    ):
+        assert f"{ref.case_id} {file}" in said
+    for ref in all_cases():
+        assert ref.archive_dir not in said
+        assert f"{ref.service}_{ref.fault}" not in said
+    assert not (tmp_path / "out" / "sealed").exists()
+
+
+def test_a_locked_export_says_what_it_covers_and_which_code_made_it(tmp_path: Path, repo: Path) -> None:
+    guard = Guard(repo)
+    guard.freeze("v1", models={})
+    source = archive.build(tmp_path / "a.zip", refs=cases("locked"))
+    ids = export_split(source, tmp_path / "out", "locked", guard=guard, expected_md5=None)
+    said = json.loads((tmp_path / "out" / "blind" / "locked.json").read_text())
+    assert said == {"cases": ids, "fingerprint": guard.fingerprint()}
+    assert len(ids) == 60
+
+
+def test_a_locked_export_that_stops_half_way_does_not_say_that_it_is_done(tmp_path: Path, repo: Path) -> None:
+    guard = Guard(repo)
+    guard.freeze("v1", models={})
+    refs = cases("locked")
+    source = archive.build(tmp_path / "a.zip", refs=refs)
+    broken = rebuilt(source, {f"{refs[-1].archive_dir}/logs.csv": None})
+    with pytest.raises(ExportError):
+        export_split(broken, tmp_path / "out", "locked", guard=guard, expected_md5=None)
+    assert not (tmp_path / "out" / "blind" / "locked.json").exists()
+
+
 # --- one canonical shape -----------------------------------------------------
 
 
@@ -148,6 +219,18 @@ def test_span_kinds_and_peers_are_derived_from_structure() -> None:
     assert (by_id["lone"]["kind"], by_id["lone"]["peer_service"]) == ("client", "currencyservice")
     assert (by_id["lone"]["error"], by_id["lone"]["status_code"]) == (True, "14")
     assert by_id["inner"]["kind"] == "internal"
+
+
+@pytest.mark.parametrize("status", ["UNAVAILABLE", "NaN", "14.5"])
+def test_a_status_that_is_not_a_code_is_refused_and_not_taken_for_unknown(status: str) -> None:
+    """Read as unknown, it would turn calls that failed into calls nobody can judge."""
+    raw = pl.read_csv(
+        archive.TRACES.format(ms=1000, us=US).replace("14.0", status).encode(),
+        infer_schema_length=None,
+        schema_overrides={"traceID": pl.String, "statusCode": pl.String},
+    )
+    with pytest.raises(pl.exceptions.PolarsError):
+        canonical_spans(raw)
 
 
 def test_log_error_text_is_kept_with_its_line() -> None:

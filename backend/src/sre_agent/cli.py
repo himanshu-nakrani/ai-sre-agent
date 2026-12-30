@@ -32,11 +32,11 @@ from sre_agent.db.tenants import (
     revoke_key,
 )
 from sre_agent.domain.inventory import Inventory
-from sre_agent.evals.export import export_split
+from sre_agent.evals.export import ExportError, LeakError, export_split
 from sre_agent.evals.guard import REPO, Guard, LockedSplitError
 from sre_agent.evals.predictions import latest_run, read_predictions
 from sre_agent.evals.run import ARMS, run_split
-from sre_agent.evals.score import load_key, render, score
+from sre_agent.evals.score import ScoringError, load_key, render, score
 from sre_agent.settings import Settings
 from sre_agent.telemetry.adapters import check_settings
 from sre_agent.worker.main import open_server, serve
@@ -46,6 +46,18 @@ class Refused(Exception):
     """The command cannot do what was asked. The text says why and is safe to print."""
 
 
+_SAFE_TO_PRINT = (
+    Refused,
+    MigrationError,
+    LockedSplitError,
+    ExportError,
+    LeakError,
+    ScoringError,
+    OSError,
+    psycopg.Error,
+)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -53,7 +65,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return int(args.run(args) or 0)
     except errors.UndefinedTable:
         problem = "the database has no schema yet; run `sre-agent migrate` first"
-    except (Refused, MigrationError, LockedSplitError, OSError, psycopg.Error) as e:
+    except _SAFE_TO_PRINT as e:
         problem = str(e).strip()
     print(f"error: {problem}", file=sys.stderr)
     return 1
@@ -244,12 +256,18 @@ def _add_evaluation(commands: Any) -> None:
         required=True
     )
 
+    freeze = evals.add_parser("freeze", help="record the code that the locked split will be held to")
+    freeze.add_argument("--note", required=True, help="what was settled on the dev split")
+    freeze.set_defaults(run=_freeze)
+
     export = evals.add_parser("export", help="turn the RE2-OB archive into blind cases and a sealed key")
     export.add_argument("--archive", type=Path, default=REPO / ".data/raw/re2-ob/RE2-OB.zip")
     export.set_defaults(run=_export)
 
     run = evals.add_parser("run", help="predict every case of a split with one arm")
-    run.add_argument("--reason", help="required to run an arm on the locked split a second time")
+    run.add_argument(
+        "--reason", help="required on the locked split if the arm, or other code, ran there before"
+    )
     run.set_defaults(run=_run)
 
     scoring = evals.add_parser("score", help="score the latest run of each arm against the sealed key")
@@ -260,6 +278,11 @@ def _add_evaluation(commands: Any) -> None:
         command.add_argument("--data", type=Path, default=REPO / ".data")
     run.add_argument("--arm", choices=sorted(ARMS), required=True)
     scoring.add_argument("--arm", choices=sorted(ARMS), action="append", required=True)
+
+
+def _freeze(args: argparse.Namespace) -> None:
+    record = Guard().freeze(args.note, models={})
+    print(f"froze source {record['fingerprint'][:12]} at commit {record['commit'][:12]}")
 
 
 def _export(args: argparse.Namespace) -> None:
@@ -273,10 +296,19 @@ def _run(args: argparse.Namespace) -> None:
 
 
 def _score(args: argparse.Namespace) -> None:
-    Guard().require(args.split)
-    key = load_key(args.data, args.split)
-    cards = [score(read_predictions(latest_run(args.data, args.split, arm)), key) for arm in args.arm]
+    guard = Guard()
+    guard.require(args.split)
+    runs = [read_predictions(latest_run(args.data, args.split, arm)) for arm in args.arm]
+    history = guard.locked_runs({p.run_id for run in runs for p in run}) if args.split == "locked" else []
+    key = load_key(args.data, args.split)  # not before it is clear that these runs may be scored
+    cards = [score(run, key) for run in runs]
     print(render(cards))
+    if history:
+        print("Runs on the locked split so far:\n")
+    for run in history:
+        reason = f"; reason: {run['reason']}" if run["reason"] else ""
+        outcome = run["outcome"] or "did not finish"
+        print(f"- {run['started_at']}: {run['arm']} on source {run['fingerprint'][:12]}, {outcome}{reason}")
     for card in cards:
         for case in card.cases:
             if not case.correct:

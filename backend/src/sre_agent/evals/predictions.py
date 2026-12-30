@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from decimal import Decimal
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, model_validator
 
 
 class RankedService(BaseModel):
@@ -37,6 +37,12 @@ class Prediction(BaseModel):
     output_tokens: int = 0
     cost_usd: Decimal = Decimal(0)
     error: str | None = None
+
+    @model_validator(mode="after")
+    def _names_a_service_only_as_an_answer(self) -> Self:
+        if self.state in ("insufficient_evidence", "failed") and self.suspected_service is not None:
+            raise ValueError(f"{self.state} may not name a service")
+        return self
 
 
 def append_prediction(path: Path, prediction: Prediction) -> None:

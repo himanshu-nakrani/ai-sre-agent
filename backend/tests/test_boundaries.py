@@ -38,7 +38,10 @@ def test_the_product_never_imports_the_harness(path: Path) -> None:
     "path", [p for p in MODULES if part(p) not in (*HARNESS, *ADAPTER_FACTORY)], ids=lambda p: str(p.name)
 )
 def test_no_other_module_names_the_replay_adapter(path: Path) -> None:
+    """Neither as a name nor in a string, such as the class name of an adapter."""
     tree = ast.parse(path.read_text())
+    texts = [n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+    assert not [t for t in texts if "replay" in t.lower()]
     names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
     names |= {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
     names |= imports(path)

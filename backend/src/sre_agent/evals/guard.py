@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -79,14 +79,19 @@ class Guard:
         models: Mapping[str, str] | None = None,
         reason: str | None = None,
     ) -> str:
-        """Write the run to the ledger before it starts, so an aborted attempt shows up too."""
+        """Write the run to the ledger before it starts, so an aborted attempt shows up too.
+
+        Only the first run of each arm, all on the same code, goes without a reason. Whoever has seen one
+        locked result and then changes something is no longer blind, whichever arm runs next.
+        """
         run_id = uuid4().hex[:12]
         if split == "dev":
             return run_id
         self.require(split, models=models)
-        if reason is None and any(e.get("arm") == arm for e in self._entries()):
+        reason, now = (reason or "").strip() or None, self.fingerprint()
+        if reason is None and any(e["arm"] == arm or e["fingerprint"] != now for e in self._runs()):
             raise LockedSplitError(
-                f"{arm!r} already ran on the locked split; a rerun needs a recorded reason"
+                f"{arm!r} already ran on the locked split, or other code did: running it again needs a reason"
             )
         self._append(
             {
@@ -94,7 +99,7 @@ class Guard:
                 "split": split,
                 "arm": arm,
                 "started_at": _now(),
-                "fingerprint": self.fingerprint(),
+                "fingerprint": now,
                 "commit": self._git("rev-parse", "HEAD"),
                 "models": dict(models or {}),
                 "reason": reason,
@@ -106,6 +111,20 @@ class Guard:
         if any(e.get("run_id") == run_id for e in self._entries()):
             self._append({"run_id": run_id, "finished_at": _now(), "outcome": outcome})
 
+    def locked_runs(self, scored: Collection[str]) -> list[dict[str, Any]]:
+        """Every locked run so far, with its outcome if it has one.
+
+        Raises unless each of the ``scored`` runs is among them and was made by the frozen code.
+        """
+        runs, now = self._runs(), self.fingerprint()
+        if strays := sorted(set(scored) - {run["run_id"] for run in runs if run["fingerprint"] == now}):
+            raise LockedSplitError(f"not in this ledger as a run of the frozen code: {', '.join(strays)}")
+        ends = {e["run_id"]: e["outcome"] for e in self._entries() if "outcome" in e}
+        return [run | {"outcome": ends.get(run["run_id"])} for run in runs]
+
+    def _runs(self) -> list[dict[str, Any]]:
+        return [e for e in self._entries() if "arm" in e]
+
     def _entries(self) -> list[dict[str, Any]]:
         if not self._ledger.exists():
             return []
@@ -116,14 +135,16 @@ class Guard:
         with self._ledger.open("a") as f:
             f.write(json.dumps(entry, sort_keys=True) + "\n")
 
-    def _git(self, *args: str) -> str | None:
+    def _git(self, *args: str) -> str:
         done = subprocess.run(  # noqa: S603 - fixed arguments, no user input
             ["git", "-C", str(self.root), *args],  # noqa: S607
             capture_output=True,
             text=True,
             check=False,
         )
-        return done.stdout.strip() if done.returncode == 0 else None
+        if done.returncode != 0:
+            raise LockedSplitError(f"git {args[0]} failed: {done.stderr.strip()}")
+        return done.stdout.strip()
 
 
 def _counts(path: Path) -> bool:

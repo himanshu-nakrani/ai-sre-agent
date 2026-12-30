@@ -8,6 +8,7 @@ import json
 import re
 import shutil
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +55,10 @@ _TELLTALE = ("inject_time", "chaos", "stress-ng", "netem")
 _TEXT_COLUMNS = {"traceID": pl.String, "spanID": pl.String, "parentSpanID": pl.String}
 
 
+class ExportError(ValueError):
+    """The archive is not what this exporter knows. Names cases by id and files by name, never the label."""
+
+
 class LeakError(RuntimeError):
     """Exported telemetry would give the answer away."""
 
@@ -69,14 +74,19 @@ def export_split(
     """Write one blind folder per case and one sealed key for the split. Returns the case ids."""
     guard.require(split)
     if expected_md5 is not None and (found := _md5(archive)) != expected_md5:
-        raise ValueError(f"archive md5 is {found}, expected {expected_md5}")
+        raise ExportError(f"archive md5 is {found}, expected {expected_md5}")
     sealed: dict[str, dict[str, Any]] = {}
+    unread: list[str] = []
     with zipfile.ZipFile(archive) as source:
         _check_layout(source)
         for ref in cases(split):
-            inject = int(float(source.read(f"{ref.archive_dir}/inject_time.txt").decode().strip()))
-            onset = alert_onset(ref.case_id, inject)
-            _export_case(source, ref, onset, data_dir / "blind" / split / ref.case_id)
+            try:
+                inject = _read(source, ref, "inject_time.txt", lambda raw: int(float(raw.decode().strip())))
+                onset = alert_onset(ref.case_id, inject)
+                _export_case(source, ref, onset, data_dir / "blind" / split / ref.case_id)
+            except ExportError as e:
+                unread.append(str(e))
+                continue
             sealed[ref.case_id] = {
                 "service": ref.service,
                 "fault": ref.fault,
@@ -84,12 +94,18 @@ def export_split(
                 "inject_time": inject,
                 "onset": onset,
             }
+    if unread:
+        raise ExportError(f"no key written, these files cannot be read: {'; '.join(unread)}")
     key = data_dir / "sealed" / f"{split}.json"
     key.parent.mkdir(parents=True, exist_ok=True)
     key.parent.chmod(0o700)
     key.write_text(json.dumps({"split": split, "cases": sealed}, indent=2, sort_keys=True) + "\n")
     key.chmod(0o600)
-    return sorted(sealed)
+    ids = sorted(sealed)
+    if split == "locked":  # written last: an export that stopped half way has none
+        made = {"cases": ids, "fingerprint": guard.fingerprint()}
+        (data_dir / "blind" / "locked.json").write_text(json.dumps(made) + "\n")
+    return ids
 
 
 def _md5(path: Path) -> str:
@@ -102,14 +118,14 @@ def _check_layout(source: zipfile.ZipFile) -> None:
     found = {m.group(1) for name in source.namelist() if (m := _CASE_DIR.match(name))}
     expected = {ref.archive_dir for ref in all_cases()}
     if found != expected:
-        raise ValueError(f"archive layout differs: {len(found & expected)} of {len(expected)} cases found")
+        raise ExportError(f"archive layout differs: {len(found & expected)} of {len(expected)} cases found")
 
 
 def _export_case(source: zipfile.ZipFile, ref: CaseRef, onset: int, dest: Path) -> None:
     frames = {
-        "metrics": canonical_metrics(_csv(source, ref, "simple_metrics.csv")),
-        "spans": canonical_spans(_csv(source, ref, "traces.csv")),
-        "logs": canonical_logs(_csv(source, ref, "logs.csv")),
+        "metrics": _read(source, ref, "simple_metrics.csv", lambda raw: canonical_metrics(_csv(raw))),
+        "spans": _read(source, ref, "traces.csv", lambda raw: canonical_spans(_csv(raw))),
+        "logs": _read(source, ref, "logs.csv", lambda raw: canonical_logs(_csv(raw))),
     }
     _check_blind(frames, ref)
     case = {
@@ -128,8 +144,14 @@ def _export_case(source: zipfile.ZipFile, ref: CaseRef, onset: int, dest: Path) 
     building.rename(dest)
 
 
-def _csv(source: zipfile.ZipFile, ref: CaseRef, name: str) -> pl.DataFrame:
-    raw = source.read(f"{ref.archive_dir}/{name}")
+def _read[T](source: zipfile.ZipFile, ref: CaseRef, name: str, parse: Callable[[bytes], T]) -> T:
+    try:
+        return parse(source.read(f"{ref.archive_dir}/{name}"))
+    except Exception as e:  # its text can hold the path in the archive, and that is the label
+        raise ExportError(f"{ref.case_id} {name} ({type(e).__name__})") from None
+
+
+def _csv(raw: bytes) -> pl.DataFrame:
     return pl.read_csv(io.BytesIO(raw), infer_schema_length=None, schema_overrides=_TEXT_COLUMNS)
 
 
@@ -202,7 +224,9 @@ def canonical_spans(raw: pl.DataFrame) -> pl.DataFrame:
         .then(pl.lit("client"))
         .otherwise(pl.lit("internal"))
     )
-    code = pl.col("statusCode").cast(pl.Float64, strict=False).cast(pl.Int64)
+    # "14.0", or blank for unknown. Any other text is refused: as unknown it would hide a call that failed.
+    text = pl.col("statusCode").cast(pl.String).replace("", None)
+    code = text.str.strip_suffix(".0").cast(pl.Int64)
     return conform(
         linked.with_columns(kind.alias("kind"), code.alias("code")).with_columns(
             pl.col("traceID").alias("trace_id"),

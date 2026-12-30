@@ -49,7 +49,7 @@ class Assessment:
 
 def assess(alert: Alert, inventory: Inventory, evidence: Evidence, *, now: int) -> Assessment:
     spec, seen = alert.window, evidence.observations
-    silent = _silent_tools(evidence)
+    silent = silent_tools(evidence)
     unheard = frozenset(SOURCE_OF[tool] for tool in silent) & SCORING_SOURCES
     ranked = tuple(rank(seen, spec, failed_sources=unheard))
     contenders = _contenders(ranked, spec, unheard)
@@ -77,7 +77,7 @@ def assess(alert: Alert, inventory: Inventory, evidence: Evidence, *, now: int) 
 # --- which sources were heard ------------------------------------------------
 
 
-def _silent_tools(evidence: Evidence) -> dict[str, str]:
+def silent_tools(evidence: Evidence) -> dict[str, str]:
     """Tools that never answered, or answered with nothing a conclusion can rest on."""
     heard = {o.source for o in evidence.observations if o.verdict in ("deviating", "healthy")}
     silent: dict[str, str] = {}

@@ -5,8 +5,9 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
-from sre_agent.evals.predictions import Prediction
+from sre_agent.evals.predictions import Prediction, read_predictions
 from sre_agent.evals.score import ScoringError, load_key, render, score
 
 KEY = {
@@ -46,6 +47,17 @@ def test_an_abstention_is_a_miss_even_when_its_ranking_was_right() -> None:
     assert card.top3 == 0
 
 
+@pytest.mark.parametrize("state", ["insufficient_evidence", "failed"])
+def test_whoever_gives_no_answer_names_no_service(state: str, tmp_path: Path) -> None:
+    """Otherwise a guess could be counted as right and reported as an abstention at the same time."""
+    answer = said("c1", "cart").model_dump(mode="json")
+    with pytest.raises(ValidationError, match="may not name a service"):
+        Prediction.model_validate(answer | {"state": state})
+    (tmp_path / "run.jsonl").write_text(json.dumps(answer | {"state": state}) + "\n")
+    with pytest.raises(ValidationError, match="may not name a service"):
+        read_predictions(tmp_path / "run.jsonl")
+
+
 def test_a_missing_prediction_is_an_error_and_not_a_smaller_denominator() -> None:
     with pytest.raises(ScoringError, match="c4"):
         score([said("c1", "cart"), said("c2", "cart"), said("c3", "email")], KEY)
@@ -61,11 +73,12 @@ def test_cost_covers_the_wrong_answers_too() -> None:
     assert card.p95_ms == 4000
 
 
-def test_the_table_shows_denominators_and_intervals() -> None:
-    text = render([score([said(c, "cart") for c in KEY], KEY)])
-    assert "2/4" in text
-    assert "95% CI" in text
-    assert "cpu" in text
+def test_every_rate_in_the_table_has_its_denominator_and_its_own_column() -> None:
+    crashed = said("c4", None).model_copy(update={"state": "failed"})
+    said_so = [said("c1", "cart"), said("c2", "email", also=("cart",)), said("c3", None), crashed]
+    arm, faults = [line for line in render([score(said_so, KEY)]).splitlines() if line.startswith("| x ")]
+    assert arm == "| x | 1/4 (25%) | 5% to 70% | 2/4 | 1/4 | 1/4 | 1.0 s | $0.0400 |"
+    assert faults == "| x | 1/2 | 0/2 |"
 
 
 def test_the_key_is_read_from_the_sealed_file(tmp_path: Path) -> None:

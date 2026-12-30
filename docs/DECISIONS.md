@@ -11,8 +11,19 @@ says how v1 reads it. Section numbers refer to the spec.
 
 ### 1.2 The locked 60 can be spent once
 Exporting, running or scoring a locked case needs a freeze record whose hash matches the code, prompts, weights and
-model ids in the working tree. Every locked run is appended to a ledger before it starts, so aborted runs show too.
+model ids in the working tree. `sre-agent eval freeze --note TEXT` writes it, and only for source that is committed.
 Until a live-model run is authorised, the locked gate is reported as **not measured**.
+
+Every locked run is appended to a ledger before it starts, so aborted runs show too. The rest follows from "once":
+
+- A run needs a reason if the same arm, or any arm on other code, has run before. Whoever has seen one locked result
+  and then changes something is no longer blind, whichever arm runs next.
+- A run needs a complete export that the frozen code made. Otherwise the one run could be spent on half the cases, or on
+  files an older exporter wrote.
+- Only runs that the ledger knows, made by the frozen code, are scored. The score lists every locked run so far with its
+  reason, and that list is published with the numbers.
+
+The guard stops mistakes, not intent: files edited by hand, or a key that somebody opens, are out of its reach.
 
 ### 1.3 Alerts for RE2-OB are synthetic, and their onset comes from the label
 RE2-OB ships an injection time and no alert. Each case is replayed as one constant storefront alert whose onset is
@@ -29,6 +40,13 @@ baseline near 100% leaves no room for it. That is a property of the gate, and it
 ### 1.5 Candidates are the whole inventory
 All 11 Online Boutique services are ranked. Restricting candidates to the five that were ever faulted would leak the
 label distribution.
+
+### 1.6 The same rules for every arm
+- An arm that abstains or crashes names no service, so a guess cannot count as right and as an abstention at once. A
+  crash is a miss, it takes the time it took, and the other cases go on.
+- A source that answered with nothing to compare is a missing source for the baseline too (section 5.1).
+- The exporter refuses what it cannot read, and names the case, the file and the kind of error, never the path in the
+  archive, which is the label. It does not fill gaps: a status it cannot read would turn failed calls into unknown ones.
 
 ## 2. Telemetry
 
