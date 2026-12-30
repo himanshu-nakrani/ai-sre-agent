@@ -1,5 +1,8 @@
 """SPEC §8.1: baseline versus incident window, sustained deviations, honest sample sizes."""
 
+import re
+from pathlib import Path
+
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
@@ -18,6 +21,19 @@ def run(incident: list[float | None], baseline: list[float | None] | None = None
     samples = [60 if v is not None else 0 for v in values]
     margin, until = kw.pop("margin", MARGIN), kw.pop("until", None)
     return compare(values, samples, SPEC, margin, min_samples=30, until=until)  # type: ignore[arg-type]
+
+
+def test_the_margins_are_the_ones_that_were_registered() -> None:
+    """The table in the decisions was written down before anything was scored."""
+    decisions = (Path(__file__).parents[3] / "docs/DECISIONS.md").read_text()
+    table = decisions.split("| Signal | Relative | Absolute floor | Unit |")[1].split("\n\n")[0]
+    rows = [[cell.strip() for cell in line.split("|")[1:4]] for line in table.splitlines()[2:]]
+    names = {"disk I/O": "disk_io", "error log lines": "error_logs", "error rate": "error_rate"}
+    registered = {
+        names.get(name, name): Margin(float(relative), float(floor.replace(",", "")))
+        for name, relative, floor in ([re.sub(r" \(.*", "", row[0]), *row[1:]] for row in rows)
+    }
+    assert registered == dict(MARGINS)
 
 
 def test_window_is_thirty_minutes_before_and_ten_after_the_onset() -> None:
@@ -47,6 +63,34 @@ def test_a_deviation_still_running_at_the_end_has_no_end() -> None:
     result = run([10, 10, 10, 10, 10, HIGH, HIGH, HIGH, HIGH, HIGH])
     assert result.first == ONSET + 5 * 60
     assert result.last is None
+
+
+def test_a_late_spike_does_not_bring_a_deviation_back() -> None:
+    for late in ([HIGH], [HIGH, HIGH], [HIGH, 10], [HIGH, 10, 10, 10]):
+        result = run([HIGH, HIGH, HIGH, *[10.0] * (7 - len(late)), *late])
+        assert result.last == ONSET + 3 * 60, (
+            "three normal minutes went by, and what follows is not sustained"
+        )
+        assert result.abnormal == 3 + late.count(HIGH), "the spike is still counted"
+
+
+def test_a_short_dip_does_not_end_a_deviation() -> None:
+    ended = run([HIGH, HIGH, HIGH, 10, 10, HIGH, 10, 10, 10, 10])
+    assert ended.last == ONSET + 6 * 60
+    running = run([HIGH, HIGH, HIGH, 10, 10, HIGH, 10, 10, HIGH, HIGH])
+    assert running.last is None
+
+
+def test_a_deviation_that_returns_and_stays_is_one_and_not_over() -> None:
+    result = run([HIGH, HIGH, HIGH, 10, 10, 10, 10, 60, 60, 60])
+    assert result.first == ONSET
+    assert result.last is None
+    assert result.incident == 50, "the median of both parts"
+
+
+def test_minutes_without_data_do_not_show_a_recovery() -> None:
+    result = run([HIGH, HIGH, HIGH, None, None, None, None, HIGH, 10, 10])
+    assert result.last == ONSET + 8 * 60
 
 
 def test_the_run_reaches_back_before_a_late_alert() -> None:

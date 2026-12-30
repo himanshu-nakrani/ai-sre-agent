@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Container, Mapping, Sequence
 from dataclasses import dataclass
 from statistics import median
 from types import MappingProxyType
@@ -72,7 +72,7 @@ class Comparison:
     incident: float | None  # median while abnormal, or of the incident window when it is not
     peak: float | None
     first: int | None  # start of the first abnormal bucket
-    last: int | None  # end of the last abnormal bucket; None while the deviation is still running
+    last: int | None  # end of its last abnormal bucket; None while the deviation is still running
     run: int  # consecutive abnormal buckets in the first sustained run
     abnormal: int  # abnormal buckets inside the incident window, sustained or not
     baseline_buckets: int
@@ -149,23 +149,37 @@ def compare(
     if newest < -MIN_RUN:
         return result("insufficient")
     must_reach = 0 if during else newest
-    sustained = next((r for r in _runs(abnormal) if len(r) >= MIN_RUN and r[-1] >= must_reach), None)
-    if sustained is None:
+    runs = _runs(abnormal)
+    at = next((n for n, r in enumerate(runs) if len(r) >= MIN_RUN and r[-1] >= must_reach), None)
+    if at is None:
         latest = [usable[i] for i in range(newest - MIN_RUN + 1, newest + 1) if i in usable]
         seen = latest if fresh and len(during) < MIN_INCIDENT_BUCKETS else during
         if len(seen) < MIN_RUN or newest in abnormal or margin.exceeded(median(seen), level):
             return result("insufficient")
         return result("healthy", incident=median(seen))
 
-    since = [i for i in abnormal if i >= sustained[0]]
-    recovered = max(usable) > since[-1]
+    bad = _episode(runs[at:], usable)
     return result(
         "deviating",
-        incident=median(usable[i] for i in since),
-        first=spec.onset + sustained[0] * spec.step,
-        last=spec.onset + (since[-1] + 1) * spec.step if recovered else None,
-        run=len(sustained),
+        incident=median(usable[i] for i in bad),
+        first=spec.onset + bad[0] * spec.step,
+        last=spec.onset + (bad[-1] + 1) * spec.step if newest > bad[-1] else None,
+        run=len(runs[at]),
     )
+
+
+def _episode(runs: Sequence[Sequence[int]], usable: Container[int]) -> list[int]:
+    """The abnormal buckets of one deviation, which begins with the first of these runs.
+
+    It is over after as many normal buckets as it takes to call something healthy. A later rise belongs to it
+    only if it is sustained too: one late spike does not show that the deviation is still running.
+    """
+    bad = list(runs[0])
+    for run in runs[1:]:
+        normal = sum(1 for i in range(bad[-1] + 1, run[0]) if i in usable)
+        if normal < MIN_RUN or len(run) >= MIN_RUN:
+            bad += run
+    return bad
 
 
 def _as_int(value: float | int | None) -> int | None:

@@ -90,6 +90,10 @@ after. A deviation is sustained when at least 3 consecutive usable buckets excee
 relative margin and the absolute floor, and the run touches the incident window. The run extends back past the alert
 onset for as long as it is unbroken, because alerts fire late. Unusable buckets break a run.
 
+A deviation lasts until its last abnormal bucket, and has no end if that is the newest one. A short dip does not end it.
+A later rise belongs to it if fewer than three normal buckets lie between, or if that rise is sustained itself. A single
+spike after the recovery does not make it look as if it were still running.
+
 `healthy` is a claim too and takes as much: three usable buckets of the incident window whose median is within the
 margin, and a newest bucket that is not outside it. Whatever lies between the two verdicts is `insufficient`, such as a
 fault that is only seen through gaps, or a rise in the last minute.
