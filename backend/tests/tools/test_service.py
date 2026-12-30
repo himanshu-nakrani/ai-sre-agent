@@ -60,6 +60,38 @@ async def test_a_trace_sample_is_about_the_services_that_were_asked_for(tmp_path
     assert [(u.service, u.calls) for u in found.untraced] == [("payment", 1)]
 
 
+async def test_only_services_of_the_inventory_are_named_in_a_trace(tmp_path: Path) -> None:
+    """Spans of anybody else are left out. A call to them went to an address, and not to a service."""
+    rows = spans(
+        span("t", "a", "web"),
+        span("t", "b", "web", parent="a", kind="client", peer="cards.example.com"),
+        span("t", "c", "web", parent="a", kind="client", peer="shadow", address="10.0.0.9:80"),
+        span("t", "d", "shadow", parent="c"),
+        span("t", "e", "shadow", parent="d", kind="client", peer="cart"),
+        span("t", "f", "cart", parent="e"),
+        span("t", "g", "web", parent="a", kind="client", peer="payment"),
+        span("t", "h", "web", parent="a", kind="internal", operation="render"),
+    )
+    case = load_case(write_case(tmp_path / "case", spans=rows))
+    asked = {"services": ["web", "cart", "payment"], **WINDOW}
+    found = await ToolService(case.inventory, case.backend).call("trace_sample", asked)
+    assert isinstance(found, TraceSample)
+    [path] = found.paths
+    assert (path.caller, path.callee) == ("web", "payment")
+    assert path.unknown_addresses == [], "no address was recorded, which is not the same as a wrong one"
+    assert [(o.service, o.address) for o in found.outside] == [
+        ("web", "10.0.0.9:80"),
+        ("web", "cards.example.com"),
+    ]
+    [trace] = found.exemplars
+    assert {s.service for s in trace.spans} == {"web", "cart"}
+    assert [s.peer for s in trace.spans if s.kind == "client"] == [
+        "cards.example.com",
+        "10.0.0.9:80",
+        "payment",
+    ]
+
+
 @pytest.mark.parametrize(
     ("tool", "args", "code"),
     [
@@ -117,6 +149,8 @@ async def test_nothing_leaves_a_tool_unredacted(tmp_path: Path) -> None:
                     address=LEAKY,
                     **failing,
                 ),
+                span("t", "c", "web", parent="a", kind="client", peer=LEAKY),
+                span("t", "d", "web", parent="a", kind="client", operation=LEAKY),
             ),
             logs=logs(log("cart", LEAKY, level="error")),
             changes=changes(

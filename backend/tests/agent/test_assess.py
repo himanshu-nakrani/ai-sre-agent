@@ -134,6 +134,17 @@ def test_a_missing_source_that_could_reverse_the_order_names_nobody() -> None:
     assert found.next_check.tool == "search_logs"
 
 
+def test_an_outside_call_explains_nobody_while_nobody_is_named() -> None:
+    calls = obs("trace", "outside_calls", "cart", "context", address="cache:6379")
+    twins = replaced(
+        obs("trace", "own_errors", "cart", "deviating"),
+        obs("trace", "own_errors", "payment", "deviating"),
+        calls.model_copy(update={"first": SPEC.onset}),
+    )
+    found = run(twins)
+    assert (found.leader, found.doubt, found.beyond) == (None, "too_close", ())
+
+
 def test_two_services_that_fit_equally_well_name_nobody() -> None:
     twins = replaced(
         obs("metric", "memory", "cart", "deviating", ratio=9.0),

@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Any
 
+import polars as pl
 from pydantic import ValidationError
 
 from sre_agent.domain.inventory import Inventory
@@ -53,7 +54,7 @@ TOOLS: Mapping[str, ToolSpec] = MappingProxyType(
             ),
             ToolSpec(
                 "trace_sample",
-                "Calls between services: errors and delay per edge, failures inside each service, examples.",
+                "Errors and delay per call edge, failures inside services, calls to other hosts, examples.",
                 TraceSampleArguments,
                 TraceSample,
             ),
@@ -134,9 +135,10 @@ class ToolService:
 
     async def _trace_sample(self, a: TraceSampleArguments, services: list[str]) -> TraceSample:
         data = await self._backend.spans(services, a.start, a.end)
+        ours = await asyncio.to_thread(_bound, data, self._inventory)
         return await asyncio.to_thread(
             summarise_spans,
-            await asyncio.to_thread(_redacted, data, "operation", "status_message", "route", "peer_address"),
+            await asyncio.to_thread(_redacted, ours, "operation", "status_message", "route", "peer_address"),
             services=services,
             known_addresses=self._inventory.addresses,
             start=a.start,
@@ -159,6 +161,19 @@ class ToolService:
     async def _list_changes(self, a: ListChangesArguments, services: list[str]) -> ChangeList:
         data = _redacted(await self._backend.changes(services, a.start, a.end), "summary")
         return summarise_changes(data, services=services, start=a.start, end=a.end, step=a.step_seconds)
+
+
+def _bound(data: SpanData, inventory: Inventory) -> SpanData:
+    """Only what services of the inventory recorded. A call to anybody else goes to an address, not a service.
+
+    Whatever this leaves as a service can end up as the suspect, and as an argument of the next check.
+    """
+    ours = pl.col("peer_service").is_in(inventory.names)
+    address = pl.when(ours).then("peer_address").otherwise(pl.coalesce("peer_address", "peer_service"))
+    frame = data.frame.filter(pl.col("service").is_in(inventory.names)).with_columns(
+        pl.when(ours).then("peer_service").alias("peer_service"), address.alias("peer_address")
+    )
+    return replace(data, frame=frame)
 
 
 def _redacted[D: (SpanData, LogData, ChangeData)](data: D, *columns: str) -> D:

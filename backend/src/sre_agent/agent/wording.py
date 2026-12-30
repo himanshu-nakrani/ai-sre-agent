@@ -22,6 +22,7 @@ from sre_agent.evidence.words import clock
 
 MAX_SERVICES = 3  # explanations offered, the leading one included
 MAX_CHANGES = 2
+MAX_OUTSIDE = 2
 
 _SAYS: Mapping[FailureMode, str] = {
     "connectivity": "calls to it are not getting through",
@@ -162,6 +163,9 @@ def plain(found: Assessment) -> Draft:
 
 def _lead(found: Assessment, leader: Candidate) -> str:
     said = [_states(leader, found.interval[0], first=True)]
+    if found.beyond:
+        outside = " ".join(o.summary for o in found.beyond[:MAX_OUTSIDE])
+        said.append(f"The cause may lie outside the inventory: {outside}")
     said += [_tied(o) for o in found.linked]
     if _missing_spans(leader, found) is not None:
         said.append(
@@ -254,7 +258,7 @@ def _reason(code: str) -> str:
 def _supporting(found: Assessment) -> tuple[Observation, ...]:
     leader = found.ranked[0]
     caveat = _missing_spans(leader, found)
-    return (*leader.supporting, *found.linked, *([caveat] if caveat else []))
+    return (*leader.supporting, *found.beyond[:MAX_OUTSIDE], *found.linked, *([caveat] if caveat else []))
 
 
 def _missing_spans(leader: Candidate, found: Assessment) -> Observation | None:

@@ -29,6 +29,7 @@ from sre_agent.tools.results import (
     LogSearch,
     LogService,
     MetricWindow,
+    OutsideCalls,
     RouteUse,
     ServiceSpans,
     ToolResult,
@@ -134,6 +135,7 @@ def _traces(result: TraceSample, spec: WindowSpec) -> list[Observation]:
         out += _service(service, spec, result.data_until)
     out += [_untraced(service, spec) for service in result.untraced]
     out += [_route(route, spec, result.data_until) for route in result.routes]
+    out += [_outside(calls, spec, result.data_until) for calls in result.outside]
     if result.sampled:
         note = "the trace source returned a sample, not every trace"
         out = [
@@ -413,31 +415,56 @@ def _untraced(service: UntracedService, spec: WindowSpec) -> Observation:
 
 def _route(route: RouteUse, spec: WindowSpec, until: int | None) -> Observation:
     """What users saw. It says that something is wrong, never where, so it is context."""
-    errors, rates = _failing(route.errors, route.judged, route.requests, "requests", spec, until)
-    slow = _slow(route.latency_p95_ms, route.requests, spec, until)
+    subject = f"{route.route} at {route.service}"
+    return _traffic("route", subject, "requests", route, {"route": route.route}, spec, until)
+
+
+def _outside(calls: OutsideCalls, spec: WindowSpec, until: int | None) -> Observation:
+    """Calls that leave the inventory. What goes wrong there counts for the service that makes them."""
+    where = (
+        f"{calls.address}, which is not in the inventory"
+        if calls.address
+        else f"an unnamed peer ({calls.operation or 'unknown operation'})"
+    )
+    subject = f"{calls.service} calls to {where}"
+    about = {"address": calls.address, "operation": calls.operation}
+    return _traffic("outside_calls", subject, "calls", calls, about, spec, until)
+
+
+def _traffic(
+    signal: str,
+    subject: str,
+    what: str,
+    seen: RouteUse | OutsideCalls,
+    about: dict[str, Any],
+    spec: WindowSpec,
+    until: int | None,
+) -> Observation:
+    """How often something failed and how long it took. It has a beginning only if one of them deviates."""
+    errors, rates = _failing(seen.errors, seen.judged, seen.requests, what, spec, until)
+    slow = _slow(seen.latency_p95_ms, seen.requests, spec, until)
     firsts = [c.first for c in (errors, slow) if c.verdict == "deviating" and c.first is not None]
     failing = (
-        f"{percent(errors.baseline)} → {percent(errors.incident)} of requests failing"
-        if any(route.judged)
-        else "whether requests failed was not recorded"
+        f"{percent(errors.baseline)} → {percent(errors.incident)} of {what} failing"
+        if any(seen.judged)
+        else f"whether {what} failed was not recorded"
     )
     return _claim(
         "trace",
-        "route",
-        route.service,
+        signal,
+        seen.service,
         "context",
-        f"{route.route} at {route.service}: {failing}, "
-        f"p95 {quantity(slow.baseline, 'ms')} → {quantity(slow.incident, 'ms')}.",
+        f"{subject}: {failing}, p95 {quantity(slow.baseline, 'ms')} → {quantity(slow.incident, 'ms')}.",
         spec,
         first=min(firsts, default=None),
-        sample_size=sum(route.requests),
+        sample_size=sum(seen.requests),
         partial=errors.partial or slow.partial,
         data={
-            "route": route.route,
-            "errors": _data(errors, "fraction of requests", rates),
-            "latency": _data(slow, "ms", route.latency_p95_ms),
+            **about,
+            "errors": _data(errors, f"fraction of {what}", rates),
+            "latency": _data(slow, "ms", seen.latency_p95_ms),
         },
-        detail=route.route,
+        detail="|".join(str(value) for value in about.values()),
     )
 
 

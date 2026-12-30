@@ -18,7 +18,7 @@ from sre_agent.telemetry.live import OtelDemoSettings, open_otel_demo
 from sre_agent.telemetry.replay import load_case
 from sre_agent.tools.service import ToolService
 from tests.claims import numbered
-from tests.shop import Fault, write_shop
+from tests.shop import CARD_NETWORK, Fault, write_shop
 from tests.telemetry.live import demo
 
 
@@ -62,6 +62,27 @@ async def test_each_fault_gets_its_own_explanation(
         assert {"call_errors", "address_mismatch"} <= signals
     else:
         assert {"own_errors", "error_logs"} <= signals
+
+
+async def test_a_host_outside_the_inventory_is_reported_and_never_the_suspect(tmp_path: Path) -> None:
+    """SPEC §10: a hypothesis names approved services only. The reader still learns where to look."""
+    folder = write_shop(tmp_path / "case", "card_network")
+    report, evidence = await replayed(folder)
+    assert (report.suspected_service, report.failure_mode) == ("payment", "application_error")
+    case = load_case(folder)
+    assert {c.service for c in report.candidates} <= set(case.inventory.names)
+    assert f"payment calls to {CARD_NETWORK}, which is not in the inventory" in report.hypothesis
+    cited = {o.signal for o in evidence.observations if o.evidence_id in report.evidence_ids}
+    assert "outside_calls" in cited
+
+    check = report.next_check
+    assert check is not None
+    assert (check.tool, check.args["services"], check.args["query"]) == (
+        "search_logs",
+        ["payment"],
+        CARD_NETWORK,
+    )
+    await ToolService(case.inventory, case.backend).call(check.tool, check.args)
 
 
 async def test_a_healthy_shop_blames_nobody(tmp_path: Path) -> None:

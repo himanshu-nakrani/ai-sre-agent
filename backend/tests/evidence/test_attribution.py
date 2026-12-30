@@ -192,6 +192,79 @@ def test_a_failed_call_to_nobody_in_particular_is_the_services_own_failure() -> 
     assert "connection refused" in seen.text("own_errors", "cart")
 
 
+def outside(*, ms: float = 40, fails: bool = False, address: str | None = "cards.example.com:443") -> Rows:
+    """checkout asks somebody who is no service of ours, and that changes at the alert."""
+    rows: Rows = []
+    for t, at, bad in requests():
+        wait, failed = (ms, fails) if bad else (40, False)
+        rows.append(span(t, "root", "checkout", at=at, ms=wait + 10, error=failed))
+        rows += served(t, "cart", "checkout", "cart", at=at, ms=8)
+        rows.append(
+            span(
+                t,
+                "out",
+                "checkout",
+                parent="root",
+                kind="client",
+                address=address,
+                operation="POST /charge",
+                at=at + 0.008,
+                ms=wait - 8,
+                error=failed,
+                code="500" if failed else "200",
+            )
+        )
+    return rows
+
+
+def test_waiting_for_nobody_in_particular_is_the_services_own_time() -> None:
+    """There is no other service to look at, so a slow outside host has to show here."""
+    seen = look(outside(ms=900))
+    own = seen["own_latency", "", "checkout"]
+    assert own.verdict == "deviating"
+    assert (own.data["baseline"], own.data["incident"]) == (42, 902), "all of it but the 8 ms for cart"
+    assert seen.suspects == ["checkout"]
+
+
+@pytest.mark.parametrize(
+    ("changed", "says"),
+    [
+        ({"fails": True}, "0% → 100% of calls failing"),
+        ({"ms": 900}, "p95 32 ms → 892 ms"),
+    ],
+)
+def test_a_reader_is_told_which_outside_address_changed(changed: dict[str, Any], says: str) -> None:
+    seen = look(outside(**changed))
+    found = seen["outside_calls", "", "checkout"]
+    assert found.verdict == "context", "it is no service, so it cannot be a suspect"
+    assert found.first == SPEC.onset
+    assert "cards.example.com:443" in found.summary
+    assert "not in the inventory" in found.summary
+    assert says in found.summary
+    assert found.data["address"] == "cards.example.com:443"
+
+
+def test_an_outside_call_that_is_as_ever_has_no_beginning() -> None:
+    assert look(outside())["outside_calls", "", "checkout"].first is None
+
+
+def test_a_call_without_any_address_is_told_by_what_it_did() -> None:
+    found = look(outside(fails=True, address=None))["outside_calls", "", "checkout"]
+    assert found.data["address"] is None
+    assert "an unnamed peer (POST /charge)" in found.summary
+
+
+def test_every_outside_address_is_evidence_of_its_own() -> None:
+    asked = [
+        span(t, f"out{n}", "checkout", parent="root", kind="client", address=f"host{n}:443", at=at, ms=1)
+        for t, at, _ in requests()
+        for n in range(2)
+    ]
+    found = [o for o in observe(summary(outside() + asked), SPEC) if o.signal == "outside_calls"]
+    assert len(found) == 3
+    assert len({o.source_event_id for o in found}) == 3
+
+
 # --- calls that lost their parent span ---------------------------------------
 
 

@@ -26,6 +26,7 @@ from sre_agent.tools.results import (
     MetricSeries,
     MetricWindow,
     MissingSeries,
+    OutsideCalls,
     RouteUse,
     ServiceSpans,
     TraceSample,
@@ -218,6 +219,7 @@ def summarise_spans(
         services=_services(_handled(servers, owned).filter(asked), owned.filter(asked), buckets),
         untraced=_untraced(frame, services),
         routes=_routes(servers.filter(asked), frame, buckets),
+        outside=_outside(owned.filter(asked), buckets),
         exemplars=_exemplars(frame),
     )
 
@@ -319,12 +321,16 @@ def _handled(servers: pl.DataFrame, owned: pl.DataFrame) -> pl.DataFrame:
     with_it = pl.col("request_failed").filter(pl.col("error")).mean().over(same)
     without = pl.col("request_failed").filter(~pl.col("error")).mean().over(same)
     matters = ((with_it >= MOSTLY) | (with_it >= 2 * without)).fill_null(False)
-    excuse = failed & pl.col("peer_service").is_not_null() & matters
+    # Waiting for nobody in particular is the service's own time: there is no other service to look at.
     waits = (
-        owned.filter((pl.col("kind") == "client") & pl.col("owner").is_not_null())
+        owned.filter(
+            (pl.col("kind") == "client")
+            & pl.col("peer_service").is_not_null()
+            & pl.col("owner").is_not_null()
+        )
         .join(requests, on=["trace_id", "owner"], how="inner")
         .with_columns(
-            excuse.alias("excuse"),
+            (failed & matters).alias("excuse"),
             # Nobody waits for what goes on after the answer.
             pl.max_horizontal("start_us", "began_us").alias("from_us"),
             pl.min_horizontal(pl.col("start_us") + pl.col("duration_us"), "answered_us").alias("to_us"),
@@ -588,6 +594,48 @@ def _routes(servers: pl.DataFrame, frame: pl.DataFrame, buckets: int) -> list[Ro
     ]
 
 
+def _outside(owned: pl.DataFrame, buckets: int) -> list[OutsideCalls]:
+    """Calls that leave the inventory, by where they went.
+
+    Kept for each service are the addresses that failed most and those that took the most time.
+    """
+    key = ["service", "address", "operation"]
+    address = pl.col("peer_address")
+    calls = owned.filter((pl.col("kind") == "client") & pl.col("peer_service").is_null()).with_columns(
+        address.alias("address"), pl.when(address.is_null()).then("operation").alias("operation")
+    )
+    sizes = (
+        calls.group_by(key)
+        .agg(pl.col("error").sum().alias("failed"), pl.col("duration_us").sum().alias("spent"))
+        .sort(key)
+    )
+    failed, spent = (
+        pl.col(column).rank("ordinal", descending=True).over("service") for column in ("failed", "spent")
+    )
+    kept = sizes.filter(((failed <= TOP) & (pl.col("failed") > 0)) | (spent <= TOP))
+    grouped = calls.group_by(*key, "bucket").agg(
+        pl.len().alias("requests"),
+        pl.col("error").count().alias("judged"),
+        pl.col("error").sum().alias("errors"),
+        _p95(pl.col("duration_us")).alias("latency"),
+    )
+    rows_by: dict[tuple[str, str | None, str | None], list[dict[str, Any]]] = {}
+    for row in grouped.iter_rows(named=True):
+        rows_by.setdefault((row["service"], row["address"], row["operation"]), []).append(row)
+    return [
+        OutsideCalls(
+            service=target[0],
+            address=target[1],
+            operation=target[2][:MAX_TEXT] if target[2] else None,
+            requests=_counts(rows_by[target], "requests", buckets),
+            judged=_counts(rows_by[target], "judged", buckets),
+            errors=_counts(rows_by[target], "errors", buckets),
+            latency_p95_ms=_times(rows_by[target], "latency", buckets),
+        )
+        for target in kept.select(key).iter_rows()
+    ]
+
+
 def _exemplars(frame: pl.DataFrame) -> list[Exemplar]:
     """A few whole traces to look at: failed ones first, then the slowest."""
     traces = (
@@ -618,7 +666,7 @@ def _exemplars(frame: pl.DataFrame) -> list[Exemplar]:
                         service=r["service"],
                         kind=r["kind"],
                         operation=(r["operation"] or "")[:MAX_TEXT],
-                        peer=r["peer_service"],
+                        peer=r["peer_service"] or r["peer_address"],
                         offset_ms=round((r["start_us"] - began) / 1000, 3),
                         duration_ms=round(r["duration_us"] / 1000, 3),
                         error=bool(r["error"]),

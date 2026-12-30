@@ -12,7 +12,7 @@ from typing import Any, Literal
 
 from sre_agent.domain.alert import Alert
 from sre_agent.domain.inventory import Inventory
-from sre_agent.domain.observation import SYMPTOM, Observation, Source
+from sre_agent.domain.observation import OWN_WORK, SYMPTOM, Observation, Source
 from sre_agent.domain.ranking import SCORING_SOURCES, WEIGHTS, Candidate, rank, reachable
 from sre_agent.domain.report import Band, NextCheck
 from sre_agent.domain.steps import SOURCE_OF, TOOL_OF, Evidence
@@ -24,6 +24,7 @@ Doubt = Literal["nothing_deviates", "cause_or_victim", "unseen_suspect", "missin
 ONE_VOTE = WEIGHTS.corroboration / len(SCORING_SOURCES)  # what a score gains when one more source agrees
 DAY = 24 * 3600
 NAMED = 3  # names in one part of a warning; the evidence lists them all
+MAX_QUERY = 200  # what search_logs accepts
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,6 +35,7 @@ class Assessment:
     band: Band
     interval: tuple[int | None, int | None]  # of the top candidate's fault; no end while it is going on
     first_abnormal: int | None  # on the path the alert is about
+    beyond: tuple[Observation, ...]  # calls out of the inventory that went wrong with the leader's own work
     linked: tuple[Observation, ...]  # changes and version splits that an observation ties to the leader
     unlinked: tuple[Observation, ...]  # changes with nothing but their timing against them
     context: tuple[Observation, ...]  # what was seen but is not evidence for or against anyone
@@ -57,6 +59,7 @@ def assess(alert: Alert, inventory: Inventory, evidence: Evidence, *, now: int) 
     first_abnormal = _first_abnormal(seen, alert.service)
     changes = [o for o in seen if o.source == "change" and o.service is not None]
     linked = _linked(ranked[0], seen, spec) if doubt is None else ()
+    beyond = _beyond(ranked[0], seen, spec) if doubt is None else ()
     return Assessment(
         ranked=ranked,
         contenders=contenders,
@@ -64,11 +67,12 @@ def assess(alert: Alert, inventory: Inventory, evidence: Evidence, *, now: int) 
         band=_band(contenders, doubt, unheard),
         interval=_interval(ranked[0], first_abnormal) if ranked else (None, None),
         first_abnormal=first_abnormal,
+        beyond=beyond,
         linked=linked,
         unlinked=tuple(o for o in changes if o not in linked),
         context=tuple(o for o in seen if o.verdict == "context" and o.source != "change"),
         silent=silent,
-        next_check=_next_check(contenders, doubt, linked, silent, seen, spec, inventory),
+        next_check=_next_check(contenders, doubt, beyond, linked, silent, seen, spec, inventory),
         warnings=_warnings(evidence, spec, now),
         data_as_of=min((c.data_until for c in evidence.calls if c.data_until is not None), default=None),
     )
@@ -177,6 +181,25 @@ def _interval(top: Candidate, first_abnormal: int | None) -> tuple[int | None, i
     return start, None if None in ends else max((e for e in ends if e is not None), default=None)
 
 
+# --- calls that leave the inventory ------------------------------------------
+
+
+def _beyond(leader: Candidate, seen: Sequence[Observation], spec: WindowSpec) -> tuple[Observation, ...]:
+    """What the leader may only be waiting for, or failing with. No later than its own work went wrong."""
+    own = [o.first for o in leader.supporting if o.signal in OWN_WORK and o.first is not None]
+    if not own:
+        return ()
+    wrong = [
+        (o.first, o)
+        for o in seen
+        if o.signal == "outside_calls"
+        and o.service == leader.service
+        and o.first is not None
+        and o.first <= min(own) + spec.step
+    ]
+    return tuple(o for _, o in sorted(wrong, key=lambda pair: pair[0]))
+
+
 # --- changes (SRE-02 AC4) ----------------------------------------------------
 
 
@@ -214,6 +237,7 @@ _ASK_AGAIN: Mapping[Source, str] = {
 def _next_check(
     contenders: Sequence[Candidate],
     doubt: Doubt | None,
+    beyond: Sequence[Observation],
     linked: Sequence[Observation],
     silent: Mapping[str, str],
     seen: Sequence[Observation],
@@ -247,6 +271,8 @@ def _next_check(
 
     leader = contenders[0]
     name, callers = leader.service, leader.unreached_by
+    if hosts := [_host(o.data["address"]) for o in beyond if o.data["address"]]:
+        return ask("search_logs", [name], f"What does {name} log about {hosts[0]}?", query=hosts[0])
     recorded = not any(o.source == "change" and o.data.get("coverage") == "not_recorded" for o in seen)
     if recorded and not linked:
         about = [name, *callers]
@@ -260,6 +286,12 @@ def _next_check(
         return ask("search_logs", [name], "What do the failing requests have in common?", query="error")
     question = f"Is {name} still outside its baseline by {clock(later)}, or has it recovered?"
     return ask("metric_window", [name], question, end=later)
+
+
+def _host(address: str) -> str:
+    """An address as a log line would mention it, short enough to search for."""
+    host, _, port = address.rpartition(":")
+    return (host if port.isdigit() else address)[:MAX_QUERY]
 
 
 # --- how good the data is (SRE-03 AC3) ---------------------------------------

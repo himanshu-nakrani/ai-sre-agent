@@ -9,6 +9,7 @@ import pytest
 from sre_agent.agent.wording import compose
 from sre_agent.domain.observation import Observation
 from sre_agent.domain.report import CutShort, Provenance, Report
+from sre_agent.tools.arguments import SearchLogsArguments
 from tests.agent.test_assess import (
     CHECKOUT_CUT_OFF,
     HEALTHY,
@@ -114,6 +115,64 @@ def test_an_unreachable_service_carries_the_caveat_about_missing_spans() -> None
     assert ids(
         PAYMENT_UNREACHABLE, "call_errors", "address_mismatch", "unmatched_calls", service="payment"
     ) <= set(said.evidence_ids)
+
+
+def outside(service: str, address: str | None, *, at: int | None = 0) -> Observation:
+    """What was seen of calls that leave the inventory. ``at`` is None while nothing is wrong with them."""
+    seen = obs("trace", "outside_calls", service, "context", address=address)
+    changes = {
+        "source_event_id": f"outside_calls:>{service}#{address}",
+        "summary": f"{service} calls to {address}",
+    }
+    return seen.model_copy(update=changes | {"first": None if at is None else SPEC.onset + at * 60})
+
+
+def test_calls_that_leave_the_inventory_are_mentioned_when_they_went_wrong_too() -> None:
+    failing, fine = outside("payment", "cards.example.com:443"), outside("payment", "db:5432", at=None)
+    elsewhere = outside("cart", "cache:6379")
+    observations = [*PAYMENT_ERRORS, fine, elsewhere, failing]
+    said = report(observations)
+    assert said.suspected_service == "payment"
+    assert (
+        "The cause may lie outside the inventory: payment calls to cards.example.com:443" in said.hypothesis
+    )
+    assert "db:5432" not in said.hypothesis
+    assert "cache:6379" not in said.hypothesis
+    [cited] = {o.evidence_id for o in numbered(observations) if o.signal == "outside_calls"} & set(
+        said.evidence_ids
+    )
+    assert cited == numbered(observations)[-1].evidence_id
+    assert said.next_check is not None
+    assert (said.next_check.tool, said.next_check.args["query"]) == ("search_logs", "cards.example.com")
+
+
+def test_only_a_few_outside_calls_are_told() -> None:
+    hosts = [outside("payment", f"host{n}:443") for n in range(3)]
+    observations = [*PAYMENT_ERRORS, *hosts]
+    said = report(observations)
+    told = [n for n in range(3) if f"host{n}:443" in said.hypothesis]
+    cited = [
+        o
+        for o in numbered(observations)
+        if o.signal == "outside_calls" and o.evidence_id in said.evidence_ids
+    ]
+    assert len(told) == len(cited) == 2
+
+
+def test_the_search_for_a_very_long_address_is_one_the_tool_accepts() -> None:
+    said = report([*PAYMENT_ERRORS, outside("payment", "x" * 300 + ":443")])
+    assert said.next_check is not None
+    SearchLogsArguments(**said.next_check.args)
+
+
+def test_an_outside_call_that_went_wrong_afterwards_explains_nothing() -> None:
+    said = report([*PAYMENT_ERRORS, outside("payment", "cards.example.com:443", at=4)])
+    assert "cards.example.com" not in said.hypothesis
+
+
+def test_an_outside_call_says_nothing_about_a_service_whose_own_work_is_fine() -> None:
+    said = report([*PAYMENT_UNREACHABLE, outside("payment", "cards.example.com:443")])
+    assert "cards.example.com" not in said.hypothesis
 
 
 def test_a_service_that_reaches_nothing_is_not_said_to_be_unreachable() -> None:

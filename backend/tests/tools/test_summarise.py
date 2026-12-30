@@ -217,6 +217,24 @@ def test_versions_are_counted_with_their_errors() -> None:
     assert seen == {"1.0": (1, 0), "1.1": (1, 1)}
 
 
+def test_outside_addresses_are_told_apart_and_only_those_that_matter_are_kept() -> None:
+    """Twenty hosts for each of two services. One of web's rarest fails, another one takes the most time."""
+    rows = [span("t", "a", "web"), span("t", "b", "cart")]
+    for n in range(20):
+        for i in range(3 if n < 18 else 1):
+            call = {"kind": "client", "address": f"host{n:02}:443", "operation": f"GET /{i}"}
+            ms, failed = 900 if n == 18 else 5, n == 19
+            rows.append(span("t", f"a{n}-{i}", "web", parent="a", ms=ms, error=failed, **call))
+            rows.append(span("t", f"b{n}-{i}", "cart", parent="b", ms=n + 1, **call))
+    outside = trace_sample(*rows).outside
+    kept = {o.address: o for o in outside if o.service == "web"}
+    assert set(kept) == {f"host{n:02}:443" for n in (0, 1, 2, 3, 18, 19)}
+    assert sum(kept["host00:443"].requests) == 3, "one address, whatever was asked there"
+    assert sum(kept["host19:443"].errors) == 1
+    assert max(v for v in kept["host18:443"].latency_p95_ms if v) == 900
+    assert len([o for o in outside if o.service == "cart"]) == 5, "a quiet service has a list of its own"
+
+
 def test_exemplars_prefer_traces_that_failed() -> None:
     result = trace_sample(
         *[span(f"ok{i}", f"s{i}", "web", ms=5) for i in range(20)],

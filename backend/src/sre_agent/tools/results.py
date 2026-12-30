@@ -120,6 +120,18 @@ class RouteUse(_Model):
     latency_p95_ms: Values
 
 
+class OutsideCalls(_Model):
+    """Calls from a service to something that is no service of the inventory, or that nobody named."""
+
+    service: str
+    address: str | None
+    operation: str | None  # what the calls did, when no address was recorded
+    requests: Counts
+    judged: Counts  # requests that recorded whether they failed
+    errors: Counts
+    latency_p95_ms: Values
+
+
 class ExemplarSpan(_Model):
     span_id: str
     parent_id: str | None
@@ -150,6 +162,7 @@ class TraceSample(ToolResult):
     services: list[ServiceSpans]
     untraced: list[UntracedService]
     routes: list[RouteUse]
+    outside: list[OutsideCalls]
     exemplars: list[Exemplar]
 
 

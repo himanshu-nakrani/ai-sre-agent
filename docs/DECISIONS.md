@@ -186,13 +186,22 @@ A ranking is as good as the blame for each single failure, so spans are read by 
 | any other failed call | the edge between the two |
 | a request that a wrong address brought to another service | the edge between the caller and the service it meant. The one that answered has never heard of such requests and is not at fault. If it passes them on, it is a proxy and simply on the way |
 | a failed request that made a failed call to a named service | not inside this service, provided that requests mostly fail along with that call, or at least twice as often as when it works. Otherwise the call is retried or ignored, and explains nothing |
-| any other failed request | inside the service. A failed call to something without a name, such as its own database, belongs here |
+| any other failed request | inside the service. A failed call to something that is not in the inventory belongs here |
 | a failed request, while failed calls lost their parent span | inside the service only if there are clearly more failed requests than such calls |
 | a request or a call without a recorded status | nowhere. It is neither a success nor a failure, and rates leave it out |
 | the time a call takes beyond its server span | the edge |
+| the time of a call to something that is not in the inventory | inside the service that makes it, like the failures of such a call |
 | the time inside the server span | the callee or further down. What its caller sees of it is context |
 | the time of a call that has no server span | the edge, once such calls became more common or nothing else can be measured. A callee that hangs never finishes its span |
 | a call that goes on after the answer was sent | only the time before the answer is waiting |
+
+**What is not in the inventory** has no line in the ranking, because a hypothesis may only name approved services
+(§10 of the spec). The tool applies this to the spans of every adapter before anything is counted: spans that other
+services recorded are left out, and the name of an unknown callee is kept as an address and not as a service. Its own
+database or a card network is then reported in a claim of its own, `outside_calls`, one for each address, or for each
+operation if no address was recorded. The claim is context and never scores. When the leading service's own work went
+wrong and such calls went wrong no later, the report says that the cause may lie outside the inventory, cites the
+claim, and proposes to search that service's log lines for the host.
 
 Log lines are told apart by their words. One that reports a failed call, in the words of the usual runtimes
 (`rpc error`, `ECONNRESET`, `no healthy upstream`), speaks about somebody else. An exit code, or a status that the
