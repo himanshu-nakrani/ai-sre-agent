@@ -75,7 +75,7 @@ export function ObservationsPanel({
   onSelectEvidence: (evidenceId: string) => void;
 }>) {
   return (
-    <section className="panel p-5" aria-labelledby="observations-heading">
+    <section id="observations-panel" className="panel scroll-mt-24 p-5" aria-labelledby="observations-heading">
       <SectionHeading
         title="Observations"
         description="Stored summaries remain readable even when their raw samples expire. Select an ID for full detail."

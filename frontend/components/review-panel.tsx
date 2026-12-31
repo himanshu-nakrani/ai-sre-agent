@@ -47,7 +47,7 @@ export function ReviewPanel({
   const isLatest = report ? report.revision === latestRevision : false;
 
   return (
-    <section className="panel p-5" aria-labelledby="reviews-heading">
+    <section id="review-panel" className="panel scroll-mt-24 p-5" aria-labelledby="reviews-heading">
       <SectionHeading
         title="Reviews & handover"
         description="Human labels are stored separately from the immutable prediction. A handover note is saved with the selected review outcome."

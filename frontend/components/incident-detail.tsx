@@ -155,6 +155,12 @@ export function IncidentDetailView({ incidentId }: Readonly<{ incidentId: string
         </div>
       ) : null}
 
+      <nav aria-label="Incident sections" className="flex flex-wrap items-center gap-2 xl:hidden">
+        <span className="mr-1 text-xs font-medium text-slate-500">Jump to:</span>
+        <a href="#observations-panel" className="btn-secondary">Evidence</a>
+        {incident.report ? <a href="#review-panel" className="btn-primary">Review &amp; handover</a> : null}
+      </nav>
+
       <div className="grid items-start gap-5 xl:grid-cols-[minmax(0,1fr)_400px]">
         <div className="min-w-0 space-y-5">
           <ReportPanel
