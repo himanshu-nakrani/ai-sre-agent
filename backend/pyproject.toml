@@ -25,6 +25,7 @@ sre-agent = "sre_agent.cli:main"
 
 [dependency-groups]
 dev = [
+  "coverage>=7.0",
   "pytest>=9.2",
   "pytest-asyncio>=1.5",
   "hypothesis>=6.179",
