@@ -17,7 +17,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from validate import DATASETS, ValidationError, full_hash, iter_valid_records, validate_file, validate_record, load_line
+from validate import DATASETS, ValidationError, full_hash, iter_valid_records, load_line
+from semantic_validate import validate_file, validate_record, validate_alert_correlations
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = Path("/root/git/ai-sre-agent")
@@ -109,6 +110,8 @@ def initialize_existing(db: sqlite3.Connection, dataset: str) -> None:
         recover_append(db, dataset)
         return
     receipt = validate_file(dataset, path, keep_duplicates=False)
+    if dataset == "alert_triage":
+        validate_alert_correlations([path])
     if receipt["records"] % BATCH:
         raise ValidationError(f"existing {path} is not on a 1000-record boundary")
     with db:
@@ -188,6 +191,8 @@ def error(db: sqlite3.Connection, dataset: str, path: str, exc: Exception) -> No
 def consume_shard(db: sqlite3.Connection, dataset: str, path: Path, start: int, end: int) -> dict[str, Any]:
     # Complete validation happens before any state mutation.
     receipt = validate_file(dataset, path, keep_duplicates=True)
+    if dataset == "alert_triage":
+        validate_alert_correlations([path])
     inserted = duplicates = 0
     try:
         with db:
@@ -217,12 +222,12 @@ def consume_shard(db: sqlite3.Connection, dataset: str, path: Path, start: int, 
 
 def validate_tail(dataset: str, path: Path, offset: int, expected_records: int) -> None:
     count = 0
-    with path.open("r", encoding="utf-8") as f:
+    with path.open("rb") as f:
         f.seek(offset)
-        for line_no, line in enumerate(f, 1):
-            if not line.strip():
+        for line_no, raw in enumerate(f, 1):
+            if not raw.strip():
                 raise ValidationError(f"blank appended line at {path}:{line_no}")
-            record = load_line(line)
+            record = load_line(raw.decode("utf-8"))
             errors = validate_record(dataset, record)
             if errors:
                 raise ValidationError(f"invalid appended record {path}:{line_no}: {errors}")
@@ -268,11 +273,6 @@ def emit(db: sqlite3.Connection, dataset: str) -> dict[str, Any] | None:
         errors = validate_record(dataset, record)
         if errors:
             raise ValidationError(f"pending record invalid: {errors}")
-    with db:
-        db.execute("""INSERT INTO batches(dataset,batch,path,records,bytes,first_id,last_id,before_bytes,after_bytes,before_sha256,after_sha256,status,sha256)
-                      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'writing',?)""",
-                   (dataset, batch, str(path.relative_to(ROOT)), BATCH, len(payload), first_id, last_id,
-                    before, before + len(payload), before_sha, digest, digest))
     try:
         with path.open("ab") as f:
             f.write(payload)
@@ -281,11 +281,17 @@ def emit(db: sqlite3.Connection, dataset: str) -> dict[str, Any] | None:
         validate_tail(dataset, path, before, BATCH)
         if path.stat().st_size != before + len(payload) or sha_file(path) != digest:
             raise ValidationError(f"append verification failed: {path}")
+        # The file append and its metadata become visible together.  If the
+        # process dies before this transaction, recovery truncates the tail and
+        # leaves the pending rows available for a retry.
         with db:
+            db.execute("""INSERT INTO batches(dataset,batch,path,records,bytes,first_id,last_id,before_bytes,after_bytes,before_sha256,after_sha256,status,sha256)
+                          VALUES (?,?,?,?,?,?,?,?,?,?,?,'ready',?)""",
+                       (dataset, batch, str(path.relative_to(ROOT)), BATCH, len(payload), first_id, last_id,
+                        before, before + len(payload), before_sha, digest, digest))
             db.execute("DELETE FROM pending WHERE dataset=? AND seq BETWEEN ? AND ?", (dataset, seq_start, seq_end))
             db.execute("UPDATE state SET total=total+1000,batch=batch+1,bytes=?,sha256=? WHERE dataset=?",
                        (before + len(payload), digest, dataset))
-            db.execute("UPDATE batches SET status='ready' WHERE dataset=? AND batch=?", (dataset, batch))
     except Exception as exc:
         error(db, dataset, str(path), exc)
         raise
@@ -296,7 +302,7 @@ def emit(db: sqlite3.Connection, dataset: str) -> dict[str, Any] | None:
 
 def next_batch(db: sqlite3.Connection, dataset: str) -> dict[str, Any] | None:
     # Never create a new append while an earlier batch awaits commit/push.
-    waiting = db.execute("SELECT * FROM batches WHERE dataset=? AND (status!='ready' OR commit_sha IS NULL OR pushed=0) ORDER BY batch LIMIT 1", (dataset,)).fetchone()
+    waiting = db.execute("SELECT * FROM batches WHERE dataset=? AND pushed=0 ORDER BY batch LIMIT 1", (dataset,)).fetchone()
     if waiting:
         return {"dataset": dataset, "batch": waiting["batch"], "total": waiting["batch"] * BATCH,
                 "path": waiting["path"], "records": waiting["records"], "bytes": waiting["bytes"],
@@ -341,6 +347,8 @@ def validate_release(db: sqlite3.Connection, dataset: str) -> dict[str, Any]:
     if not path.exists():
         return {"dataset": dataset, "records": 0, "valid": True, "bytes": 0}
     receipt = validate_file(dataset, path, keep_duplicates=False)
+    if dataset == "alert_triage":
+        receipt["cross_record"] = validate_alert_correlations([path])
     state = db.execute("SELECT * FROM state WHERE dataset=?", (dataset,)).fetchone()
     if receipt["records"] != state["total"] or receipt["bytes"] != state["bytes"] or receipt["sha256"] != state["sha256"]:
         raise ValidationError(f"release/state mismatch for {dataset}")

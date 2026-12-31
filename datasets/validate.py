@@ -189,8 +189,6 @@ def validate_incident(record: dict[str, Any], errors: list[str]) -> None:
         errors.append("alert.window_seconds must be 600")
 
     logs = _list(record.get("logs"), "logs", errors)
-    if not logs:
-        errors.append("logs must contain synthetic observations")
     for i, raw in enumerate(logs):
         row = _dict(raw, f"logs[{i}]", errors)
         _timestamp(row.get("ts"), f"logs[{i}].ts", errors)
@@ -207,8 +205,8 @@ def validate_incident(record: dict[str, Any], errors: list[str]) -> None:
     _timestamp(window.get("baseline_start"), "metrics.window.baseline_start", errors)
     _timestamp(window.get("incident_start"), "metrics.window.incident_start", errors)
     series = _list(metrics.get("series"), "metrics.series", errors)
-    if not series:
-        errors.append("metrics.series must not be empty")
+    if not series and metrics.get("source_status") != "failed":
+        errors.append("metrics.series must not be empty unless the metric source failed")
     for i, raw in enumerate(series):
         row = _dict(raw, f"metrics.series[{i}]", errors)
         if row.get("service") not in services:
@@ -248,10 +246,15 @@ def validate_incident(record: dict[str, Any], errors: list[str]) -> None:
         if change.get("service") not in services:
             errors.append(f"recent_changes[{i}].service is outside the inventory")
         _timestamp(change.get("at"), f"recent_changes[{i}].at", errors)
-        _bool(change.get("linked_to_fault"), f"recent_changes[{i}].linked_to_fault", errors)
+        _str(change.get("observed_relation"), f"recent_changes[{i}].observed_relation", errors)
+        if "linked_to_fault" in change:
+            errors.append(f"recent_changes[{i}] contains answer-key flag linked_to_fault")
 
-    if record.get("root_cause") not in CAUSES:
-        errors.append("root_cause is outside the required fault catalog")
+    if record.get("should_abstain"):
+        if record.get("root_cause") is not None:
+            errors.append("abstention must have a null root_cause label")
+    elif record.get("root_cause") not in CAUSES:
+        errors.append("complete incident root_cause is outside the required fault catalog")
     evidence = _list(record.get("evidence"), "evidence", errors)
     evidence_ids: set[str] = set()
     for i, raw in enumerate(evidence):
@@ -421,11 +424,13 @@ def iter_valid_records(dataset: str, path: Path, *, keep_duplicates: bool = Fals
                 record_id = record["id"]
                 logical_hash = content_hash(record)
                 full = full_hash(record)
-                if record_id in seen_ids and seen_ids[record_id] != full:
-                    raise ValidationError(f"{path}:{line_number}: same ID with different content: {record_id}")
-                if logical_hash in seen_content and seen_content[logical_hash] != record_id:
+                if record_id in seen_ids:
+                    if seen_ids[record_id] != full:
+                        raise ValidationError(f"{path}:{line_number}: same ID with different content: {record_id}")
                     if not keep_duplicates:
-                        raise ValidationError(f"{path}:{line_number}: duplicate logical content across IDs {seen_content[logical_hash]} and {record_id}")
+                        raise ValidationError(f"{path}:{line_number}: duplicate record ID {record_id}")
+                if logical_hash in seen_content and not keep_duplicates:
+                    raise ValidationError(f"{path}:{line_number}: duplicate logical content across IDs {seen_content[logical_hash]} and {record_id}")
                 seen_ids[record_id] = full
                 seen_content[logical_hash] = record_id
                 yield line_number, record, logical_hash
@@ -457,7 +462,7 @@ def validate_file(dataset: str, path: Path, *, keep_duplicates: bool = False) ->
                 duplicates += 1
             contents.add(logical_hash)
             if dataset == "incident_scenarios":
-                causes[record["root_cause"]] += 1
+                causes["<abstain>" if record["root_cause"] is None else record["root_cause"]] += 1
                 severities[record["alert"]["severity"]] += 1
             elif dataset == "remediation_approval":
                 decisions[record["expected_decision"]] += 1
