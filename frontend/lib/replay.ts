@@ -1,4 +1,5 @@
 import type {
+  Environment,
   FailureMode,
   IncidentDetail,
   IncidentState,
@@ -19,7 +20,7 @@ export interface ReplaySnapshot {
   reportRevision: number | null;
   firstAbnormalAt: string | null;
   dataAsOf: string | null;
-  suspectedService: string | null;
+  suspectedService: string;
   failureMode: FailureMode | null;
   hypothesis: string;
   evidence: ObservationOut[];
@@ -54,7 +55,11 @@ export const REPLAY_CAVEATS: Record<ReplayKind, string> = {
     "Missing server spans alone are inconclusive under incomplete tracing. This assessment rests on the positive client-side connection failure and destination mismatch, not on absent spans alone.",
 };
 
-export function toReplaySnapshot(incident: IncidentDetail, kind: ReplayKind): ReplaySnapshot {
+export function toReplaySnapshot(
+  incident: IncidentDetail,
+  kind: ReplayKind,
+  environments: Environment[],
+): ReplaySnapshot {
   if (incident.telemetry_adapter !== "replay") {
     throw new Error(
       `Incident ${incident.incident_id} uses ${incident.telemetry_adapter} telemetry, not the replay adapter.`,
@@ -75,10 +80,16 @@ export function toReplaySnapshot(incident: IncidentDetail, kind: ReplayKind): Re
 
   const suspectedService = report.suspected_service?.trim() || null;
   const affectedRoute = incident.affected_route?.trim() || null;
-  const hasPaymentService = suspectedService !== null && /payment/i.test(suspectedService);
-  const hasPaymentPath = affectedRoute !== null && /payment/i.test(affectedRoute);
-  if (!hasPaymentService && !hasPaymentPath) {
-    throw new Error(`Incident ${incident.incident_id} has no payment service or path for ${kind}.`);
+  const environment = environments.find((item) => item.name === incident.environment);
+  if (!environment) {
+    throw new Error(
+      `Incident ${incident.incident_id} has no service inventory for ${incident.environment}.`,
+    );
+  }
+  if (!suspectedService || !isPaymentService(environment, suspectedService)) {
+    throw new Error(
+      `Incident ${incident.incident_id} did not identify an inventory-valid payment service for ${kind}.`,
+    );
   }
 
   const citedIds = new Set([...report.evidence_ids, ...report.counter_evidence_ids]);
@@ -107,8 +118,21 @@ export function toReplaySnapshot(incident: IncidentDetail, kind: ReplayKind): Re
   };
 }
 
+function isPaymentService(environment: Environment, service: string): boolean {
+  const requested = service.toLowerCase();
+  const canonical = environment.services.find((name) => {
+    if (name.toLowerCase() === requested) return true;
+    return environment.aliases[name]?.some((alias) => alias.toLowerCase() === requested) ?? false;
+  });
+  if (!canonical) return false;
+  const normalized = canonical.toLowerCase();
+  return normalized === "payment" || normalized === "paymentservice" ||
+    environment.aliases[canonical]?.some((alias) => alias.toLowerCase() === "payment") === true;
+}
+
 export async function resolveReplayColumns(
   incidents: Record<ReplayKind, Promise<IncidentDetail>>,
+  environments: Environment[],
 ): Promise<ResolvedReplayColumns> {
   const settled = await Promise.allSettled(REPLAY_KINDS.map((kind) => incidents[kind]));
   const columns: ReplayColumns = { paymentFailure: null, paymentUnreachable: null };
@@ -122,7 +146,10 @@ export async function resolveReplayColumns(
       continue;
     }
     try {
-      columns[kind] = { kind, snapshot: toReplaySnapshot(result.value, kind) };
+      columns[kind] = {
+        kind,
+        snapshot: toReplaySnapshot(result.value, kind, environments),
+      };
     } catch (error) {
       errors[kind] = error;
     }

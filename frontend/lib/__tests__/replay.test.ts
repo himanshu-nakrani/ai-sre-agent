@@ -1,7 +1,17 @@
 import { describe, expect, it } from "vitest";
 
 import { resolveReplayColumns, toReplaySnapshot } from "@/lib/replay";
-import type { IncidentDetail, ObservationOut, ReportOut } from "@/lib/types";
+import type { Environment, IncidentDetail, ObservationOut, ReportOut } from "@/lib/types";
+
+const ENVIRONMENTS: Environment[] = [{
+  name: "recorded-shop",
+  services: ["checkoutservice", "frontend", "paymentservice"],
+  aliases: {
+    checkoutservice: ["checkout"],
+    frontend: [],
+    paymentservice: ["payment"],
+  },
+}];
 
 function observation(evidenceId: string): ObservationOut {
   return {
@@ -87,27 +97,50 @@ function unreachableIncident(): IncidentDetail {
 
 describe("replay provenance", () => {
   it("requires the replay adapter, a saved report, and the expected mode for each column", () => {
-    expect(() => toReplaySnapshot(incident({ telemetry_adapter: "otel_demo" }), "paymentFailure")).toThrow("not the replay adapter");
-    expect(() => toReplaySnapshot(incident({ report: null }), "paymentFailure")).toThrow("no saved report");
-    expect(() => toReplaySnapshot(incident(), "paymentUnreachable")).toThrow("requires connectivity");
-    expect(() => toReplaySnapshot(unreachableIncident(), "paymentFailure")).toThrow("requires application_error");
+    expect(() => toReplaySnapshot(
+      incident({ telemetry_adapter: "otel_demo" }), "paymentFailure", ENVIRONMENTS,
+    )).toThrow("not the replay adapter");
+    expect(() => toReplaySnapshot(
+      incident({ report: null }), "paymentFailure", ENVIRONMENTS,
+    )).toThrow("no saved report");
+    expect(() => toReplaySnapshot(
+      incident(), "paymentUnreachable", ENVIRONMENTS,
+    )).toThrow("requires connectivity");
+    expect(() => toReplaySnapshot(
+      unreachableIncident(), "paymentFailure", ENVIRONMENTS,
+    )).toThrow("requires application_error");
   });
 
-  it("requires payment service or path context instead of canonical relabeling", () => {
+  it("requires an inventory-valid payment suspect instead of payment text in a route", () => {
     expect(() => toReplaySnapshot(incident({
       affected_route: "POST /checkout",
       report: report({ suspected_service: "checkoutservice" }),
-    }), "paymentFailure")).toThrow("no payment service or path");
+    }), "paymentFailure", ENVIRONMENTS)).toThrow("inventory-valid payment service");
 
-    const paymentPath = toReplaySnapshot(incident({
+    expect(() => toReplaySnapshot(incident({
+      affected_route: "POST /payment/authorize",
+      report: report({ suspected_service: "checkoutservice" }),
+    }), "paymentFailure", ENVIRONMENTS)).toThrow("inventory-valid payment service");
+
+    expect(() => toReplaySnapshot(incident({
       affected_route: "POST /payment/authorize",
       report: report({ suspected_service: null }),
-    }), "paymentFailure");
-    expect(paymentPath.affectedRoute).toBe("POST /payment/authorize");
+    }), "paymentFailure", ENVIRONMENTS)).toThrow("inventory-valid payment service");
+  });
+
+  it("resolves an approved payment alias case-insensitively and requires its inventory", () => {
+    const alias = toReplaySnapshot(incident({
+      report: report({ suspected_service: " Payment " }),
+    }), "paymentFailure", ENVIRONMENTS);
+    expect(alias.suspectedService).toBe("Payment");
+
+    expect(() => toReplaySnapshot(
+      incident(), "paymentFailure", [],
+    )).toThrow("no service inventory");
   });
 
   it("includes only cited supporting and counter observations", () => {
-    const snapshot = toReplaySnapshot(incident(), "paymentFailure");
+    const snapshot = toReplaySnapshot(incident(), "paymentFailure", ENVIRONMENTS);
     expect(snapshot.evidence.map((item) => item.evidence_id)).toEqual(["ev-support", "ev-counter"]);
     expect(snapshot.evidence.some((item) => item.evidence_id === "ev-uncited")).toBe(false);
     expect(snapshot.reportRevision).toBe(4);
@@ -117,18 +150,18 @@ describe("replay provenance", () => {
   it("rejects zero citations and citations with no available observation", () => {
     expect(() => toReplaySnapshot(incident({
       report: report({ evidence_ids: [], counter_evidence_ids: [] }),
-    }), "paymentFailure")).toThrow("no cited supporting or counter observations");
+    }), "paymentFailure", ENVIRONMENTS)).toThrow("no cited supporting or counter observations");
 
     expect(() => toReplaySnapshot(incident({
       report: report({ evidence_ids: ["ev-missing"], counter_evidence_ids: [] }),
-    }), "paymentFailure")).toThrow("no available observations for its citations");
+    }), "paymentFailure", ENVIRONMENTS)).toThrow("no available observations for its citations");
   });
 
   it("keeps a valid column when the other column has the wrong mode", async () => {
     const resolved = await resolveReplayColumns({
       paymentFailure: Promise.resolve(unreachableIncident()),
       paymentUnreachable: Promise.resolve(unreachableIncident()),
-    });
+    }, ENVIRONMENTS);
 
     expect(resolved.columns.paymentFailure).toBeNull();
     expect(resolved.errors.paymentFailure).toBeInstanceOf(Error);
@@ -140,7 +173,7 @@ describe("replay provenance", () => {
     const resolved = await resolveReplayColumns({
       paymentFailure: Promise.reject(new Error("incident not found")),
       paymentUnreachable: Promise.resolve(unreachableIncident()),
-    });
+    }, ENVIRONMENTS);
 
     expect(resolved.columns.paymentFailure).toBeNull();
     expect(resolved.errors.paymentFailure).toEqual(new Error("incident not found"));

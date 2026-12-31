@@ -25,11 +25,11 @@ const STATES: IncidentState[] = ["queued", "running", "waiting", "succeeded", "f
 type StateFilter = IncidentState | "all";
 
 export function IncidentQueue() {
-  const { environments, environmentsError } = useConsole();
+  const { principalKey, environments, environmentsError } = useConsole();
   const [state, setState] = useState<StateFilter>("all");
   const [environment, setEnvironment] = useState("all");
   const queue = usePolling(
-    `queue:${state}:${environment}`,
+    JSON.stringify(["queue", principalKey, state, environment]),
     (signal) =>
       getIncidentQueue(
         {

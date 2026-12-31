@@ -7,7 +7,7 @@ from uuid import UUID
 
 from psycopg.rows import DictRow
 
-from sre_agent.db import events
+from sre_agent.db import events, incidents
 from sre_agent.db.pool import Conn, fetch_all, fetch_one
 from sre_agent.db.tenants import load_environment
 
@@ -73,6 +73,7 @@ async def create_review(
     if duplicate is not None:
         raise ReviewExists
 
+    await incidents.lock_incident(conn, tenant_id, incident_id)
     latest = await _latest_report(conn, tenant_id, incident_id)
     if latest is None:
         raise ReportNotFound
@@ -134,6 +135,7 @@ async def update_review(
     handover_note: str | None,
 ) -> DictRow:
     """Replace a review's mutable fields, never its revision, reviewer, or the prediction."""
+    await incidents.lock_incident(conn, tenant_id, incident_id)
     found = await fetch_one(
         conn,
         "SELECT r.reviewer_id, r.report_revision, i.environment, "

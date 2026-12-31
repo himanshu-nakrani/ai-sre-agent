@@ -29,6 +29,7 @@ export interface Me {
 export interface Environment {
   name: string;
   services: string[];
+  aliases: Record<string, string[]>;
 }
 
 export interface IncidentSummary {

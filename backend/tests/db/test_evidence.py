@@ -124,6 +124,21 @@ async def test_another_investigation_collects_its_own_evidence(conn: Conn, job: 
     assert await ids(conn, job) == ["ev_0001", "ev_0002", "ev_0003", "ev_0004"]
     assert await ids(conn, again) == ["ev_0005", "ev_0006", "ev_0007", "ev_0008"], "ids are never reused"
 
+    shown = await read_incident(conn, job.tenant_id, job.incident_id)
+    assert shown is not None
+    assert shown["report"] is None
+    assert [o["evidence_id"] for o in shown["observations"]] == [
+        "ev_0001",
+        "ev_0002",
+        "ev_0003",
+        "ev_0004",
+        "ev_0005",
+        "ev_0006",
+        "ev_0007",
+        "ev_0008",
+    ]
+    assert [call["seq"] for call in shown["tool_calls"]] == [1, 2]
+
 
 async def test_evidence_is_read_in_the_order_it_was_numbered(conn: Conn, job: jobs.Job) -> None:
     await conn.execute("UPDATE incidents SET evidence_seq = 9998")

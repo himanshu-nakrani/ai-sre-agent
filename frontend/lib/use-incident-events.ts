@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 
 import { asApiError, getEvents, type ApiError } from "@/lib/api";
 import type { EventOut } from "@/lib/types";
+import { shouldDiscardCachedData } from "@/lib/use-polling";
 
 interface EventState {
   events: EventOut[];
@@ -11,8 +12,13 @@ interface EventState {
   loading: boolean;
 }
 
-export function useIncidentEvents(incidentId: string, resetKey: number): EventState {
-  const [state, setState] = useState<EventState>({ events: [], error: null, loading: true });
+interface KeyedEventState extends EventState {
+  key: string;
+}
+
+export function useIncidentEvents(incidentId: string, resetKey: string): EventState {
+  const key = JSON.stringify([incidentId, resetKey]);
+  const [state, setState] = useState<KeyedEventState>({ key, events: [], error: null, loading: true });
 
   useEffect(() => {
     let active = true;
@@ -20,8 +26,6 @@ export function useIncidentEvents(incidentId: string, resetKey: number): EventSt
     let cursor = 0;
     let timer: NodeJS.Timeout | undefined;
     let controller: AbortController | undefined;
-
-    setState({ events: [], error: null, loading: true });
 
     function schedule() {
       if (active) timer = setTimeout(() => void poll(), 4000);
@@ -44,9 +48,11 @@ export function useIncidentEvents(incidentId: string, resetKey: number): EventSt
           cursor = Math.max(cursor, ...page.map((event) => event.sequence));
           if (active) {
             setState((previous) => {
-              const bySequence = new Map(previous.events.map((event) => [event.sequence, event]));
+              const retained = previous.key === key ? previous.events : [];
+              const bySequence = new Map(retained.map((event) => [event.sequence, event]));
               for (const event of page) bySequence.set(event.sequence, event);
               return {
+                key,
                 events: Array.from(bySequence.values()).sort((a, b) => a.sequence - b.sequence),
                 error: null,
                 loading: false,
@@ -56,11 +62,25 @@ export function useIncidentEvents(incidentId: string, resetKey: number): EventSt
           if (page.length < 500) break;
         }
         if (active) {
-          setState((previous) => ({ ...previous, error: null, loading: false }));
+          setState((previous) => ({
+            key,
+            events: previous.key === key ? previous.events : [],
+            error: null,
+            loading: false,
+          }));
         }
       } catch (error) {
         if (!active || requestController.signal.aborted) return;
-        setState((previous) => ({ ...previous, error: asApiError(error), loading: false }));
+        const apiError = asApiError(error);
+        setState((previous) => {
+          const preserve = previous.key === key && !shouldDiscardCachedData(apiError);
+          return {
+            key,
+            events: preserve ? previous.events : [],
+            error: apiError,
+            loading: false,
+          };
+        });
       } finally {
         running = false;
         schedule();
@@ -81,7 +101,10 @@ export function useIncidentEvents(incidentId: string, resetKey: number): EventSt
       controller?.abort();
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [incidentId, resetKey]);
+  }, [incidentId, resetKey, key]);
 
+  if (state.key !== key) {
+    return { events: [], error: null, loading: true };
+  }
   return state;
 }

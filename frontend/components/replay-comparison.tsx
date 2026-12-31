@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState, type FormEvent } from "react";
 
+import { useConsole } from "@/components/console-context";
 import {
   Badge,
   EmptyState,
@@ -26,6 +27,7 @@ import {
   type ReplayColumns,
   type ReplayKind,
 } from "@/lib/replay";
+import type { Environment } from "@/lib/types";
 import { usePolling } from "@/lib/use-polling";
 
 interface ReplayComparisonProps {
@@ -148,7 +150,7 @@ function ReplayNotice() {
       <FlaskConical className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
       <p>
         <span className="font-semibold">API-VERIFIED REPLAY SNAPSHOTS · NOT A LIVE VIEW. </span>
-        Each displayed column was checked against its replay adapter, saved report, expected failure mode, payment context, and cited evidence.
+        Each displayed column was checked against its replay adapter, saved report, expected failure mode, inventory-valid payment suspect, and cited evidence.
       </p>
     </div>
   );
@@ -160,13 +162,31 @@ interface ApiReplayResult {
 }
 
 function ApiReplay({ ids }: Readonly<{ ids: ActiveIds }>) {
+  const { principalKey, environments, environmentsLoading, environmentsError } = useConsole();
+  if (!environments) {
+    if (environmentsLoading) return <LoadingBlock label="Loading service inventory…" />;
+    return environmentsError ? (
+      <ErrorBanner error={environmentsError} title="Replay snapshots are unavailable" />
+    ) : null;
+  }
+  return <LoadedApiReplay ids={ids} principalKey={principalKey} environments={environments} />;
+}
+
+function LoadedApiReplay({
+  ids,
+  principalKey,
+  environments,
+}: Readonly<{ ids: ActiveIds; principalKey: string; environments: Environment[] }>) {
   const replay = usePolling<ApiReplayResult>(
-    `api-replay:${ids.failure}:${ids.unreachable}`,
+    JSON.stringify(["api-replay", principalKey, ids.failure, ids.unreachable]),
     async (signal) => {
-      const resolved = await resolveReplayColumns({
-        paymentFailure: getIncident(ids.failure, undefined, signal),
-        paymentUnreachable: getIncident(ids.unreachable, undefined, signal),
-      });
+      const resolved = await resolveReplayColumns(
+        {
+          paymentFailure: getIncident(ids.failure, undefined, signal),
+          paymentUnreachable: getIncident(ids.unreachable, undefined, signal),
+        },
+        environments,
+      );
       const errors: Partial<Record<ReplayKind, ApiError>> = {};
       for (const kind of REPLAY_KINDS) {
         const error = resolved.errors[kind];
@@ -230,7 +250,7 @@ function ReplayCard({
   }
 
   const { snapshot } = data;
-  const service = snapshot.suspectedService ?? snapshot.affectedRoute ?? "No service or path asserted";
+  const service = snapshot.suspectedService;
   const firstFailing = data.kind === "paymentUnreachable" && snapshot.failureMode === "connectivity"
     ? `Payment path → ${service}`
     : service;

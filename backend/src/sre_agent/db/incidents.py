@@ -1,7 +1,8 @@
 """From alerts to incidents (SRE-01), and what a commander may do to an investigation.
 
-Every function runs in the caller's transaction. Rows are locked in one order everywhere, job before incident,
-so the API and the workers cannot deadlock.
+Every function runs in the caller's transaction. Rows are locked in one order everywhere, job before incident.
+Alert intake takes its fingerprint and then tenant-capacity advisory locks; report creation takes the job row
+lock before the incident row lock shared with reviews.
 """
 
 from __future__ import annotations
@@ -48,10 +49,26 @@ async def lock_fingerprint(conn: Conn, tenant_id: UUID, environment: str, finger
     await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (key,))
 
 
+async def lock_capacity(conn: Conn, tenant_id: UUID) -> None:
+    """Serialize new-incident capacity checks per tenant, after the fingerprint lock and never for joins."""
+    key = f"queue-capacity\x1f{tenant_id}"
+    await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (key,))
+
+
+async def lock_incident(conn: Conn, tenant_id: UUID, incident_id: UUID) -> bool:
+    """Take the report/review lock, after any job row lock; False when this tenant has no such incident."""
+    row = await fetch_one(
+        conn,
+        "SELECT 1 FROM incidents WHERE tenant_id = %s AND id = %s FOR NO KEY UPDATE",
+        (tenant_id, incident_id),
+    )
+    return row is not None
+
+
 async def accept_alert(
     conn: Conn, origin: Origin, environment: str, alert: Alert, *, received_at: datetime, max_waiting: int
 ) -> Accepted:
-    """Join the open correlation window or start an incident. The caller holds the fingerprint lock."""
+    """Join the open correlation window or start an incident. The API caller holds the fingerprint lock."""
     known = await fetch_one(
         conn,
         "SELECT id FROM incidents WHERE tenant_id = %s AND environment = %s AND fingerprint = %s "
@@ -60,6 +77,7 @@ async def accept_alert(
     )
     if known is not None:
         return await _join(conn, origin, known["id"], alert, received_at)
+    await lock_capacity(conn, origin.tenant_id)
     if await jobs.count_waiting(conn, origin.tenant_id) >= max_waiting:
         raise QueueFull
     return await _open(conn, origin, environment, alert, received_at)

@@ -1,19 +1,24 @@
 "use client";
 
-import type { ReactNode } from "react";
+import { useEffect, type ReactNode } from "react";
 
 import { AppHeader } from "@/components/app-header";
 import { ConsoleContext } from "@/components/console-context";
 import { getEnvironments, getMe } from "@/lib/api";
+import { onSessionChange, principalCacheKey } from "@/lib/client-session";
 import { usePolling } from "@/lib/use-polling";
 
 export function ConsoleShell({ children }: Readonly<{ children: ReactNode }>) {
   const me = usePolling("principal", getMe, 60_000);
-  const environments = usePolling("environments", getEnvironments, 60_000);
+  const principalKey = principalCacheKey(me.data);
+  const environments = usePolling(JSON.stringify(["environments", principalKey]), getEnvironments, 60_000);
+
+  useEffect(() => onSessionChange(() => window.location.reload()), []);
 
   return (
     <ConsoleContext.Provider
       value={{
+        principalKey,
         me: me.data,
         meLoading: me.loading,
         meError: me.error,

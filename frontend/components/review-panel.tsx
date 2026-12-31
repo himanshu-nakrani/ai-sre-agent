@@ -13,7 +13,7 @@ import {
 } from "@/components/ui";
 import { asApiError, createReview, updateReview, type ApiError } from "@/lib/api";
 import { formatTimestamp, titleCase } from "@/lib/format";
-import { validateReview, type ReviewErrors } from "@/lib/review";
+import { nextReviewAttempt, validateReview, type ReviewErrors } from "@/lib/review";
 import type {
   IncidentDetail,
   Review,
@@ -234,19 +234,21 @@ function ReviewForm({
     setErrors({});
     setSubmitting(true);
     try {
+      const fingerprint = JSON.stringify([
+        incidentId,
+        existingReview?.review_id ?? null,
+        validation.value,
+      ]);
+      const attempt = nextReviewAttempt(idempotency.current, fingerprint, () => crypto.randomUUID());
+      idempotency.current = attempt;
       if (existingReview) {
         await updateReview(incidentId, existingReview.review_id, {
           outcome: validation.value.outcome,
           final_service_label: validation.value.final_service_label,
           handover_note: validation.value.handover_note,
-        });
+        }, attempt.key);
       } else {
-        const fingerprint = JSON.stringify(validation.value);
-        const key = idempotency.current?.fingerprint === fingerprint
-          ? idempotency.current.key
-          : crypto.randomUUID();
-        idempotency.current = { fingerprint, key };
-        await createReview(incidentId, validation.value, key);
+        await createReview(incidentId, validation.value, attempt.key);
       }
       onSaved();
     } catch (error) {

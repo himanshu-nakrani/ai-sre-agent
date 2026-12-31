@@ -155,6 +155,7 @@ class StoredLedger:
         """The report, the incident's outcome and the end of the job, together or not at all."""
         async with self.pool.connection() as conn, conn.transaction():
             await jobs.hold(conn, self.job)
+            assert await incidents.lock_incident(conn, self.job.tenant_id, self.job.incident_id)
             revision = await reports.save_report(conn, self.job, report)
             await jobs.finish(conn, self.job, "succeeded")
             await conn.execute(

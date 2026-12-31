@@ -168,22 +168,25 @@ export async function getIncidentQueue(
   filters: IncidentFilters,
   signal?: AbortSignal,
 ): Promise<IncidentQueueResult> {
-  const first = await getIncidents(filters, signal);
+  const limit = filters.limit ?? PAGE_SIZE;
+  const initialOffset = filters.offset ?? 0;
+  const first = await getIncidents({ ...filters, limit, offset: initialOffset }, signal);
   const byId = new Map<string, IncidentSummary>();
   for (const incident of first.incidents) byId.set(incident.incident_id, incident);
 
-  for (let offset = PAGE_SIZE; offset < first.total; offset += PAGE_SIZE) {
+  for (let offset = initialOffset + limit; offset < first.total; offset += limit) {
     if (offset > 100_000) break;
-    const page = await getIncidents({ ...filters, offset }, signal);
+    const page = await getIncidents({ ...filters, limit, offset }, signal);
     if (page.incidents.length === 0) break;
     for (const incident of page.incidents) byId.set(incident.incident_id, incident);
   }
 
   const incidents = Array.from(byId.values()).sort(compareIncidents);
+  const expected = Math.max(0, first.total - initialOffset);
   return {
     incidents,
     total: first.total,
-    partial: incidents.length < first.total,
+    partial: incidents.length < expected,
   };
 }
 
@@ -244,23 +247,13 @@ export function createReview(
   });
 }
 
-export async function updateReview(
+export function updateReview(
   incidentId: string,
   reviewId: string,
   review: ReviewEditInput,
+  idempotencyKey: string,
   signal?: AbortSignal,
 ): Promise<Review> {
-  const fingerprint = JSON.stringify([
-    reviewId,
-    review.outcome,
-    review.final_service_label,
-    review.handover_note,
-  ]);
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(fingerprint));
-  const idempotencyKey = Array.from(new Uint8Array(digest), (byte) =>
-    byte.toString(16).padStart(2, "0"),
-  ).join("");
-
   return apiFetch<Review>(
     `/incidents/${encodeURIComponent(incidentId)}/reviews/${encodeURIComponent(reviewId)}`,
     { method: "PUT", body: review, idempotencyKey, signal },

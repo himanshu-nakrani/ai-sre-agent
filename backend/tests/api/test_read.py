@@ -4,7 +4,13 @@ from uuid import uuid4
 
 import pytest
 
+from sre_agent.db import investigations as worker
+from sre_agent.db.investigations import StoredLedger
+from sre_agent.db.tenants import add_environment
+from sre_agent.domain.inventory import Inventory
+from sre_agent.domain.steps import Outcome, Step
 from tests.api.conftest import Api
+from tests.claims import SPEC, metric
 
 
 async def test_the_queue_is_severity_first_then_oldest(api: Api) -> None:
@@ -88,6 +94,13 @@ async def test_environments_list_their_services(api: Api) -> None:
     body = (await api.call("GET", "/v1/environments")).json()
     assert [e["name"] for e in body["environments"]] == ["lab-shop-1", "lab-shop-2"]
     assert body["environments"][0]["services"] == ["checkoutservice", "frontend", "paymentservice"]
+    aliases = {
+        "checkoutservice": ["checkout"],
+        "frontend": [],
+        "paymentservice": ["payment"],
+    }
+    assert body["environments"][0]["aliases"] == aliases
+    assert body["environments"][1]["aliases"] == aliases
 
 
 async def test_a_waiting_investigation_can_be_cancelled_and_started_again(api: Api) -> None:
@@ -121,3 +134,59 @@ async def test_repeating_a_mutation_with_its_key_returns_the_first_answer(api: A
     first, second = [await api.call("POST", url, headers=headers) for _ in range(2)]
     assert (first.status_code, second.status_code) == (202, 202)
     assert first.json() == second.json()
+
+
+async def test_an_environment_without_services_has_empty_aliases(api: Api) -> None:
+    async with api.pool.connection() as conn:
+        await add_environment(
+            conn, api.acme.id, "empty", adapter="none", config={}, inventory=Inventory(services=())
+        )
+
+    body = (await api.call("GET", "/v1/environments")).json()
+    empty = next(environment for environment in body["environments"] if environment["name"] == "empty")
+    assert empty["services"] == []
+    assert empty["aliases"] == {}
+
+
+async def test_report_less_incident_keeps_earlier_job_evidence(api: Api) -> None:
+    created = (await api.alert()).json()["incident_id"]
+    first = await worker.begin(api.pool, "w1", 30)
+    assert first is not None
+    await StoredLedger(api.pool, first, "w1").save(
+        0,
+        1,
+        Outcome(
+            step=Step(tool="metric_window", args={"services": ["checkoutservice"]}),
+            status="ok",
+            latency_ms=1,
+            observations=metric("checkoutservice"),
+            data_until=SPEC.end,
+        ),
+    )
+    await worker.give_up(api.pool, first, "w1", error="test failure")
+
+    restarted = await api.call("POST", f"/v1/incidents/{created}/investigations")
+    assert restarted.status_code == 202
+    second = await worker.begin(api.pool, "w2", 30)
+    assert second is not None
+    await StoredLedger(api.pool, second, "w2").save(
+        0,
+        1,
+        Outcome(
+            step=Step(tool="search_logs", args={"query": "checkout"}),
+            status="error",
+            latency_ms=1,
+            error_code="source_unavailable",
+            message="down",
+        ),
+    )
+
+    body = (await api.call("GET", f"/v1/incidents/{created}")).json()
+    assert body["report"] is None
+    assert [o["evidence_id"] for o in body["observations"]] == [
+        "ev_0001",
+        "ev_0002",
+        "ev_0003",
+        "ev_0004",
+    ]
+    assert [call["seq"] for call in body["tool_calls"]] == [1, 2]

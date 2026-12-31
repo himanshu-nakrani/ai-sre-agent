@@ -96,14 +96,14 @@ async def read_incident(
     if found is None and revision is not None:
         return None
     job, report = found or (None, None)
+    # No selected report means all evidence so far; a selected report keeps its own job's evidence.
     observations = await fetch_all(
         conn,
         "SELECT evidence_id, source, service, peer, signal, verdict, summary, observed_at, sample_size, "
         "partial, redacted FROM observations WHERE tenant_id = %s AND incident_id = %s "
-        "AND job_id = coalesce(%s::uuid, (SELECT job_id FROM tool_calls WHERE tenant_id = %s "
-        "                                 AND incident_id = %s ORDER BY seq DESC LIMIT 1)) "
+        "AND (%s::uuid IS NULL OR job_id = %s) "
         "ORDER BY length(evidence_id), evidence_id",
-        (*key, job, *key),
+        (*key, job, job),
     )
     calls = await fetch_all(
         conn,

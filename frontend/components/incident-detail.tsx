@@ -4,6 +4,7 @@ import { ArrowLeft, LoaderCircle } from "lucide-react";
 import Link from "next/link";
 import { useState } from "react";
 
+import { useConsole } from "@/components/console-context";
 import {
   EventsPanel,
   ObservationsPanel,
@@ -28,20 +29,21 @@ import { useIncidentEvents } from "@/lib/use-incident-events";
 import { usePolling } from "@/lib/use-polling";
 
 export function IncidentDetailView({ incidentId }: Readonly<{ incidentId: string }>) {
+  const { principalKey } = useConsole();
   const [revision, setRevision] = useState<number | undefined>(undefined);
   const [refreshIndex, setRefreshIndex] = useState(0);
   const [selectedEvidenceId, setSelectedEvidenceId] = useState<string | null>(null);
   const detail = usePolling(
-    `incident:${incidentId}:${revision ?? "latest"}:${refreshIndex}`,
+    JSON.stringify(["incident", principalKey, incidentId, revision ?? "latest", refreshIndex]),
     (signal) => getIncident(incidentId, revision, signal),
     5000,
   );
   const reviews = usePolling(
-    `reviews:${incidentId}:${refreshIndex}`,
+    JSON.stringify(["reviews", principalKey, incidentId, refreshIndex]),
     (signal) => getReviews(incidentId, signal),
     5000,
   );
-  const events = useIncidentEvents(incidentId, refreshIndex);
+  const events = useIncidentEvents(incidentId, JSON.stringify([principalKey, refreshIndex]));
   const incident = detail.data;
   const latestRevision = incident
     ? Math.max(0, ...incident.report_revisions, incident.report?.revision ?? 0)

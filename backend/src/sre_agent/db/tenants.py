@@ -141,7 +141,10 @@ async def list_environments(conn: Conn, tenant_id: UUID) -> list[DictRow]:
     return await fetch_all(
         conn,
         """
-        SELECT e.name, array_remove(array_agg(s.name ORDER BY s.name), NULL) AS services
+        SELECT e.name, array_remove(array_agg(s.name ORDER BY s.name), NULL) AS services,
+               coalesce(
+                   jsonb_object_agg(s.name, s.aliases) FILTER (WHERE s.name IS NOT NULL), '{}'::jsonb
+               ) AS aliases
         FROM environments e LEFT JOIN services s ON s.tenant_id = e.tenant_id AND s.environment = e.name
         WHERE e.tenant_id = %s GROUP BY e.name ORDER BY e.name
         """,

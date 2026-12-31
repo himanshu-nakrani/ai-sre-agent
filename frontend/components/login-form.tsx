@@ -4,6 +4,8 @@ import { Activity, KeyRound } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useState, type FormEvent } from "react";
 
+import { publishSessionChange } from "@/lib/client-session";
+
 interface SessionErrorEnvelope {
   error?: { message?: string };
 }
@@ -29,6 +31,7 @@ export function LoginForm() {
       if (!response.ok) {
         throw new Error(payload?.error?.message ?? "Sign-in failed. Check your API key and try again.");
       }
+      publishSessionChange();
       setApiKey("");
       router.replace("/");
       router.refresh();

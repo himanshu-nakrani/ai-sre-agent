@@ -6,6 +6,7 @@ import type { ApiError } from "@/lib/api";
 import type { Environment, Me } from "@/lib/types";
 
 export interface ConsoleContextValue {
+  principalKey: string;
   me: Me | null;
   meLoading: boolean;
   meError: ApiError | null;

@@ -63,6 +63,7 @@ class Me(BaseModel):
 class EnvironmentOut(BaseModel):
     name: str
     services: list[str]
+    aliases: dict[str, list[str]]
 
 
 class Environments(BaseModel):

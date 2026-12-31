@@ -15,6 +15,10 @@ interface KeyedPollingState<T> extends PollingState<T> {
   key: string;
 }
 
+export function shouldDiscardCachedData(error: ApiError): boolean {
+  return error.status === 401 || error.status === 403 || error.status === 404;
+}
+
 export function usePolling<T>(
   key: string,
   fetcher: (signal: AbortSignal) => Promise<T>,
@@ -39,8 +43,6 @@ export function usePolling<T>(
     let timer: NodeJS.Timeout | undefined;
     let controller: AbortController | undefined;
 
-    setState({ key, data: null, error: null, loading: true, updatedAt: null });
-
     function schedule() {
       if (active) timer = setTimeout(() => void poll(), intervalMs);
     }
@@ -62,12 +64,17 @@ export function usePolling<T>(
         }
       } catch (error) {
         if (!active || requestController.signal.aborted) return;
-        setState((previous) => ({
-          ...previous,
-          key,
-          error: asApiError(error),
-          loading: false,
-        }));
+        const apiError = asApiError(error);
+        setState((previous) => {
+          const preserve = previous.key === key && !shouldDiscardCachedData(apiError);
+          return {
+            key,
+            data: preserve ? previous.data : null,
+            error: apiError,
+            loading: false,
+            updatedAt: preserve ? previous.updatedAt : null,
+          };
+        });
       } finally {
         running = false;
         schedule();

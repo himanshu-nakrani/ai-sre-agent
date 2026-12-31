@@ -2,6 +2,7 @@
 
 import { Clock3, Database, FileClock, X } from "lucide-react";
 
+import { useConsole } from "@/components/console-context";
 import {
   Badge,
   EmptyState,
@@ -46,8 +47,9 @@ function LoadedObservation({
   observations,
   onClose,
 }: ObservationInspectorProps & { evidenceId: string }) {
+  const { principalKey } = useConsole();
   const observation = usePolling(
-    `observation:${incidentId}:${evidenceId}`,
+    JSON.stringify(["observation", principalKey, incidentId, evidenceId]),
     (signal) => getObservation(incidentId, evidenceId, signal),
     30_000,
   );

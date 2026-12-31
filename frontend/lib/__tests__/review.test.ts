@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 
-import { normalizeHandoverNote, validateReview, type ReviewValidationInput } from "@/lib/review";
+import {
+  nextReviewAttempt,
+  normalizeHandoverNote,
+  validateReview,
+  type ReviewValidationInput,
+} from "@/lib/review";
 import type { ReviewOutcome } from "@/lib/types";
 
 const BASE_REVIEW: ReviewValidationInput = {
@@ -114,5 +119,21 @@ describe("review outcome validation", () => {
   it("normalizes an empty handover to null without changing internal whitespace", () => {
     expect(normalizeHandoverNote("  First line\n  second line  ")).toBe("First line\n  second line");
     expect(normalizeHandoverNote(" \n ")).toBeNull();
+  });
+
+  it("reuses a key only for identical retries within one attempt", () => {
+    const keys = ["first-a", "b", "second-a"];
+    let calls = 0;
+    const createKey = () => keys[calls++];
+    const firstA = nextReviewAttempt(null, "A", createKey);
+
+    expect(nextReviewAttempt(firstA, "A", createKey)).toBe(firstA);
+    const attemptB = nextReviewAttempt(firstA, "B", createKey);
+    const secondA = nextReviewAttempt(attemptB, "A", createKey);
+
+    expect(firstA.key).toBe("first-a");
+    expect(attemptB.key).toBe("b");
+    expect(secondA.key).toBe("second-a");
+    expect(calls).toBe(3);
   });
 });

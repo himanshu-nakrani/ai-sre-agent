@@ -32,6 +32,20 @@ export function normalizeHandoverNote(note: string): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+export interface ReviewAttempt {
+  fingerprint: string;
+  key: string;
+}
+
+export function nextReviewAttempt(
+  current: ReviewAttempt | null,
+  fingerprint: string,
+  createKey: () => string,
+): ReviewAttempt {
+  if (current?.fingerprint === fingerprint) return current;
+  return { fingerprint, key: createKey() };
+}
+
 export function validateReview(input: ReviewValidationInput): ReviewValidation {
   const errors: ReviewErrors = {};
 

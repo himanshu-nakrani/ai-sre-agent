@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { apiFetch, createReview, getMe, updateReview } from "@/lib/api";
-import type { Review, ReviewInput } from "@/lib/types";
+import { apiFetch, createReview, getIncidentQueue, getMe, updateReview } from "@/lib/api";
+import type { IncidentSummary, Review, ReviewInput } from "@/lib/types";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -94,27 +94,63 @@ describe("same-origin API client", () => {
     expect(fetchMock.mock.calls[0][0]).toBe("/api/backend/v1/me");
   });
 
-  it("reuses the fingerprinted PUT key for identical retries and changes it with the review or body", async () => {
-    const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(new Response("{}", {
+  it("loads every remaining page with a custom limit and offset", async () => {
+    const incidents: IncidentSummary[] = Array.from({ length: 5 }, (_, index) => ({
+      incident_id: `inc-${index}`,
+      environment: "recorded-shop",
+      telemetry_adapter: "replay",
+      fingerprint: `fingerprint-${index}`,
+      service_hint: "checkoutservice",
+      affected_route: null,
+      severity: "high",
+      state: "succeeded",
+      onset_at: "2026-01-15T03:00:00Z",
+      first_abnormal_at: null,
+      first_seen_at: `2026-01-15T03:0${index}:00Z`,
+      last_seen_at: "2026-01-15T03:10:00Z",
+      alert_count: 1,
+      suspected_service: null,
+      report_state: null,
+    }));
+    const fetchMock = vi.fn().mockImplementation((input: unknown) => {
+      const url = new URL(String(input), "http://console.test");
+      const limit = Number(url.searchParams.get("limit"));
+      const offset = Number(url.searchParams.get("offset"));
+      return Promise.resolve(new Response(JSON.stringify({
+        incidents: incidents.slice(offset, offset + limit),
+        total: incidents.length,
+      }), { status: 200, headers: { "Content-Type": "application/json" } }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await getIncidentQueue({ limit: 2, offset: 1 });
+
+    expect(result.incidents.map((incident) => incident.incident_id)).toEqual([
+      "inc-1", "inc-2", "inc-3", "inc-4",
+    ]);
+    expect(result.total).toBe(5);
+    expect(result.partial).toBe(false);
+    const offsets = fetchMock.mock.calls.map(([input]) =>
+      Number(new URL(String(input), "http://console.test").searchParams.get("offset")),
+    );
+    expect(offsets).toEqual([1, 3]);
+  });
+
+  it("forwards the current attempt's review edit and idempotency key", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response("{}", {
       status: 200,
       headers: { "Content-Type": "application/json" },
-    })));
+    }));
     vi.stubGlobal("fetch", fetchMock);
     const edit = { outcome: "accepted", final_service_label: null, handover_note: "Checked." } as const;
 
-    await updateReview("inc-1", "review-1", edit);
-    await updateReview("inc-1", "review-1", { ...edit });
-    await updateReview("inc-1", "review-1", { ...edit, handover_note: "Changed." });
-    await updateReview("inc-1", "review-2", edit);
+    await updateReview("inc-1", "review-1", edit, "idem-edit-123");
 
-    const keys = fetchMock.mock.calls.map((call) => {
-      const init = call[1] as RequestInit;
-      expect(init.method).toBe("PUT");
-      return new Headers(init.headers).get("Idempotency-Key");
-    });
-    expect(keys[0]).toMatch(/^[a-f0-9]{64}$/);
-    expect(keys[1]).toBe(keys[0]);
-    expect(keys[2]).not.toBe(keys[0]);
-    expect(keys[3]).not.toBe(keys[0]);
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const headers = new Headers(init.headers);
+    expect(url).toBe("/api/backend/v1/incidents/inc-1/reviews/review-1");
+    expect(init.method).toBe("PUT");
+    expect(init.body).toBe(JSON.stringify(edit));
+    expect(headers.get("Idempotency-Key")).toBe("idem-edit-123");
   });
 });

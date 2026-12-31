@@ -7,6 +7,7 @@ import { useState } from "react";
 
 import { useConsole } from "@/components/console-context";
 import { cn } from "@/components/ui";
+import { publishSessionChange } from "@/lib/client-session";
 
 const NAV_ITEMS = [
   { href: "/", label: "Incident queue", icon: LayoutList },
@@ -32,6 +33,7 @@ export function AppHeader() {
         setLogoutError(true);
         return;
       }
+      publishSessionChange();
       window.location.replace("/login");
     } catch {
       setLogoutError(true);

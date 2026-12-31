@@ -1,10 +1,12 @@
 """SRE-01: which alerts become an incident, and which join one."""
 
 import asyncio
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
+from sre_agent.db import incidents
+from sre_agent.db.pool import Conn
 from tests.api.conftest import START, Api, alert_body
 
 
@@ -194,3 +196,25 @@ async def test_a_full_queue_refuses_new_incidents_but_still_counts_alerts(api: A
     joined = await api.alert(fingerprint="a")
     assert (joined.status_code, joined.json()["alert_count"]) == (202, 2)
     assert (await api.alert(fingerprint="c", key=api.rival.keys["source"])).status_code == 202
+
+
+@pytest.mark.parametrize("overrides", [{"max_waiting_jobs": 1}])
+async def test_concurrent_new_incidents_cannot_overfill_the_queue(
+    api: Api, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    barrier = asyncio.Barrier(2)
+    lock = incidents.lock_capacity
+
+    async def arrive_together(conn: Conn, tenant_id: UUID) -> None:
+        await asyncio.wait_for(barrier.wait(), timeout=10)
+        await lock(conn, tenant_id)
+
+    monkeypatch.setattr(incidents, "lock_capacity", arrive_together)
+    answers = await asyncio.gather(api.alert(fingerprint="a"), api.alert(fingerprint="b"))
+
+    assert sorted(answer.status_code for answer in answers) == [202, 503]
+    refused = next(answer for answer in answers if answer.status_code == 503)
+    assert refused.json()["error"]["code"] == "queue_full"
+    assert (await api.one("SELECT count(*) AS n FROM incidents"))["n"] == 1
+    queued = await api.one("SELECT count(*) AS n FROM jobs_outbox WHERE state = 'queued'")
+    assert queued["n"] == 1
