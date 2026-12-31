@@ -1,0 +1,28 @@
+# All that `list_changes` needs: reading what was rolled out and scaled in the shop's namespace.
+# Not included on purpose: configmaps (they hold the fault switches), pod logs, and any right to write.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: sre-agent-changes
+  namespace: otel-demo
+rules:
+  - apiGroups: ["apps"]
+    resources: ["replicasets"]
+    verbs: ["list"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: sre-agent-changes
+  namespace: otel-demo
+subjects:
+  - kind: ServiceAccount
+    name: sre-agent
+    namespace: sre-agent
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: sre-agent-changes

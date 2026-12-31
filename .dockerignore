@@ -1,0 +1,12 @@
+.git
+.data
+**/.venv
+**/node_modules
+**/.next
+**/__pycache__
+**/*.pyc
+**/.mypy_cache
+**/.ruff_cache
+**/.pytest_cache
+backend/2026-*.txt
+deploy/app/.env

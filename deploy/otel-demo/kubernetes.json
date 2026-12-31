@@ -1,0 +1,19 @@
+{
+  "prometheus": {
+    "url": "http://prometheus.otel-demo:9090"
+  },
+  "jaeger": {
+    "url": "http://jaeger.otel-demo:16686/jaeger/ui"
+  },
+  "opensearch": {
+    "url": "http://opensearch.otel-demo:9200"
+  },
+  "kubernetes": {
+    "namespace": "otel-demo",
+    "api": {
+      "url": "https://kubernetes.default.svc",
+      "token_file": "/var/run/secrets/kubernetes.io/serviceaccount/token",
+      "ca_file": "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+    }
+  }
+}

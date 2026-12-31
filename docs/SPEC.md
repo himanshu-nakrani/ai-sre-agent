@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Draft v1, pre-implementation; all thresholds below are targets, not measured results |
+| Status | Implementation candidate v1; thresholds are targets unless a measured result is linked |
 | Owner | Himanshu Nakrani (solo builder) |
 | Repo | `himanshu-nakrani/ai-sre-agent` (private) |
 | Stack | FastAPI, Next.js, Postgres + pgvector, LangGraph (planner), MCP (tools), object storage for trace samples |

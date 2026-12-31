@@ -1,0 +1,35 @@
+# datasets, blind exports, sealed answer keys, local databases: never committed
+.data/
+.pgdata/
+
+# python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.hypothesis/
+*.egg-info/
+dist/
+build/
+.coverage
+htmlcov/
+
+# node
+node_modules/
+.next/
+out/
+*.tsbuildinfo
+next-env.d.ts
+playwright-report/
+test-results/
+.playwright-cli/
+
+# env and editors
+.env
+.env.*
+!.env.example
+.DS_Store
+.idea/
+.vscode/

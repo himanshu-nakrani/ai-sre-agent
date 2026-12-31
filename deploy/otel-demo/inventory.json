@@ -1,0 +1,22 @@
+{
+  "services": [
+    {"name": "frontend-proxy", "addresses": ["frontend-proxy:8080"]},
+    {"name": "frontend", "addresses": ["frontend:8080"]},
+    {"name": "checkout", "aliases": ["oteldemo.CheckoutService"], "addresses": ["checkout:5050", "checkout:8080"]},
+    {"name": "payment", "aliases": ["oteldemo.PaymentService"], "addresses": ["payment:50051", "payment:8080"]},
+    {"name": "cart", "aliases": ["oteldemo.CartService"], "addresses": ["cart:7070", "cart:8080"]},
+    {"name": "product-catalog", "aliases": ["oteldemo.ProductCatalogService"], "addresses": ["product-catalog:3550", "product-catalog:8080"]},
+    {"name": "currency", "aliases": ["oteldemo.CurrencyService"], "addresses": ["currency:7001", "currency:8080"]},
+    {"name": "shipping", "aliases": ["oteldemo.ShippingService"], "addresses": ["shipping:50050", "shipping:8080"]},
+    {"name": "quote", "addresses": ["quote:8090", "quote:8080"]},
+    {"name": "email", "aliases": ["oteldemo.EmailService"], "addresses": ["email:6060", "email:8080"]},
+    {"name": "recommendation", "aliases": ["oteldemo.RecommendationService"], "addresses": ["recommendation:9001", "recommendation:8080"]},
+    {"name": "ad", "aliases": ["oteldemo.AdService"], "addresses": ["ad:9555", "ad:8080"]},
+    {"name": "image-provider", "addresses": ["image-provider:8081"]},
+    {"name": "accounting"},
+    {"name": "fraud-detection"},
+    {"name": "kafka", "addresses": ["kafka:9092"]},
+    {"name": "valkey-cart", "addresses": ["valkey-cart:6379"]},
+    {"name": "astronomy-db", "addresses": ["astronomy-db:5432"]}
+  ]
+}
