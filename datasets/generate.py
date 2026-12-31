@@ -58,8 +58,8 @@ CHANGE_CAUSES = frozenset(("bad deploy", "config change", "feature flag", "schem
 CONTRIBUTOR_CAUSES = tuple(c for c in ROOT_CAUSES if c not in CONNECTIVITY and c not in CHANGE_CAUSES)
 BASE = int(datetime(2026, 12, 1, tzinfo=timezone.utc).timestamp())
 DAY = 86400
-VERSION = "mistral-synthetic-v10"
-DEFAULT_SEED = "mistral-eval-2027-01-01-v10"
+VERSION = "mistral-synthetic-v11"
+DEFAULT_SEED = "mistral-eval-2027-01-01-v11"
 _GENERATOR_HASH: str | None = None
 
 
@@ -696,7 +696,11 @@ def make_alert(index: int, seed: str) -> dict[str, Any]:
     reason = {14: "Maintenance-window suppression: expected synthetic change activity; tune rather than page.",
               15: "Seasonal-traffic false positive: expected baseline volume without sustained errors.",
               16: "Flapping alert: repeated transitions lack a sustained incident-window deviation.",
-              17: "Isolated threshold crossing without corroborating evidence; do not page."}.get(slot, f"{outcome} with expected delta {delta}s and alert_count {count}; {action}.")
+              17: "Isolated threshold crossing without corroborating evidence; do not page.",
+              18: "Independent real incident with no paired alert; delta is not applicable.",
+              19: "Independent real incident with no paired alert; delta is not applicable."}.get(slot)
+    if reason is None:
+        reason = f"{outcome} with expected delta {delta}s and alert_count {count}; {action}."
     rationale = f"{reason} case_link_id={case_link}; correlation_group={group}; linked_alert_id={linked_id}; first_seen={iso(first_seen)}; last_seen={iso(last_seen)}. Route to {routing}."
     return {"id": record_id("alert_triage", index), "alert": alert, "context": context, "severity": severity,
             "is_real_incident": real, "duplicate_of": duplicate_of, "routing_team": routing, "rationale": rationale}

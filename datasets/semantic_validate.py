@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Independent semantic validation for mistral-synthetic-v10 JSONL files.
+"""Independent semantic validation for mistral-synthetic-v11 JSONL files.
 
 Base JSON/schema checks are in validate.py.  This module checks causal and
 cross-record meaning without importing the generator or its label functions.
@@ -686,6 +686,8 @@ def _alert_errors(record: dict[str, Any]) -> list[str]:
             errors.append("independent alert has duplicate/count/related metadata")
         if context.get("first_seen_at") != alert.get("onset") or context.get("last_seen_at") != alert.get("onset") or context.get("alert_storm"):
             errors.append("independent alert has invalid first/last/storm metadata")
+        if "expected delta" in record["rationale"].lower() and "not applicable" not in record["rationale"].lower():
+            errors.append("independent alert rationale claims a numeric delta despite null structured delta")
     else:
         if outcome not in PAIRED_OUTCOMES or not isinstance(linked, str) or linked == record["id"] or not context.get("case_link_id") or not context.get("correlation_group"):
             errors.append("paired alert lacks valid case/incident/link identity")

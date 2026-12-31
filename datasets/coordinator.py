@@ -23,11 +23,21 @@ from semantic_validate import validate_file, validate_record, validate_alert_cor
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = Path("/root/git/ai-sre-agent")
 DATA = ROOT / "datasets"
-SHARDS = SOURCE / "datasets" / "shards"
+SHARDS = SOURCE / "datasets" / ".work" / "release-v11-shards"
 WORK = DATA / ".work"
 DB_PATH = WORK / "append.sqlite3"
 BATCH = 1000
 LIMIT = 100 * 1024 * 1024
+EXPECTED_PROVENANCE = {
+    "generator_version": "mistral-synthetic-v11",
+    "seed": "mistral-eval-2027-01-01-v11",
+    "generator_sha256": "51af9222fed29cc4d2dbf61879cfb71e548de57eec11a5df4f52052593d3e8c2",
+}
+
+
+def require_release_provenance(receipt: dict[str, Any]) -> None:
+    if receipt.get("provenance") != EXPECTED_PROVENANCE:
+        raise ValidationError(f"shard provenance does not match the frozen v11 release contract: {receipt.get('provenance')}")
 TARGETS = {"incident_scenarios": 150000, "root_cause_grading": 100000, "remediation_approval": 100000, "alert_triage": 150000}
 SHARD_RE = re.compile(r"_(\d+)_(\d+)\.jsonl$")
 
@@ -191,6 +201,7 @@ def error(db: sqlite3.Connection, dataset: str, path: str, exc: Exception) -> No
 def consume_shard(db: sqlite3.Connection, dataset: str, path: Path, start: int, end: int) -> dict[str, Any]:
     # Complete validation happens before any state mutation.
     receipt = validate_file(dataset, path, keep_duplicates=True)
+    require_release_provenance(receipt)
     if dataset == "alert_triage":
         validate_alert_correlations([path])
     inserted = duplicates = 0
@@ -347,6 +358,7 @@ def validate_release(db: sqlite3.Connection, dataset: str) -> dict[str, Any]:
     if not path.exists():
         return {"dataset": dataset, "records": 0, "valid": True, "bytes": 0}
     receipt = validate_file(dataset, path, keep_duplicates=False)
+    require_release_provenance(receipt)
     if dataset == "alert_triage":
         receipt["cross_record"] = validate_alert_correlations([path])
     state = db.execute("SELECT * FROM state WHERE dataset=?", (dataset,)).fetchone()
