@@ -1,0 +1,6 @@
+# Coordinator-only work files; final merged JSONL and documentation are publishable.
+shards/
+.work/
+*.tmp
+*.tmp-*
+__pycache__/
