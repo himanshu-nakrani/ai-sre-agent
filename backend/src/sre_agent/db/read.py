@@ -13,7 +13,10 @@ from sre_agent.db.pool import Conn, fetch_all, fetch_one
 from sre_agent.db.reports import list_revisions, read_report
 
 _SUMMARY = """
-  i.id AS incident_id, i.environment, i.fingerprint, i.service_hint, i.affected_route, i.severity, i.state,
+  i.id AS incident_id, i.environment,
+  (SELECT e.adapter FROM environments e WHERE e.tenant_id = i.tenant_id AND e.name = i.environment)
+    AS telemetry_adapter,
+  i.fingerprint, i.service_hint, i.affected_route, i.severity, i.state,
   i.onset_at, i.first_abnormal_at, i.first_seen_at, i.last_seen_at, i.alert_count,
   latest.suspected_service, latest.state AS report_state
 """
@@ -46,7 +49,7 @@ async def list_incidents(
     limit: int,
     offset: int,
 ) -> tuple[list[DictRow], int]:
-    """The queue: most severe first, newest first within a severity (SRE-06 AC1)."""
+    """The queue: most severe first, oldest first within a severity (SRE-06 AC1)."""
     values = {
         "tenant": tenant_id,
         "states": list(states) or None,
@@ -57,7 +60,7 @@ async def list_incidents(
     rows = await fetch_all(
         conn,
         f"SELECT {_SUMMARY} FROM incidents i {_LATEST} WHERE {_QUEUE} "  # noqa: S608 - constants only
-        "ORDER BY i.severity_rank, i.first_seen_at DESC, i.id LIMIT %(limit)s OFFSET %(offset)s",
+        "ORDER BY i.severity_rank, i.first_seen_at, i.id LIMIT %(limit)s OFFSET %(offset)s",
         values,
     )
     count = await fetch_one(conn, f"SELECT count(*) AS n FROM incidents i WHERE {_QUEUE}", values)  # noqa: S608

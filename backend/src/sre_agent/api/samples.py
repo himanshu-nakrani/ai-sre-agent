@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timedelta
+from typing import Literal
 
 from fastapi import APIRouter, Request, Response
 
 from sre_agent.api.errors import ApiError, ErrorBody
 from sre_agent.api.schemas import SampleOut
-from sre_agent.samples import FolderSamples, SampleStore
+from sre_agent.samples import FolderSamples, S3Samples, SampleStore
 
 log = logging.getLogger(__name__)
 
@@ -22,18 +23,21 @@ async def sample_of(
     """What a reader of an observation may see of its sample. Never a reason to refuse the observation."""
     if key is None:
         return None
+    delivery: Literal["api", "direct"] = "direct" if isinstance(store, S3Samples) else "api"
     left = int((stored_at + timedelta(days=days) - now).total_seconds())
     if left <= 0:
-        return SampleOut(state="expired")
+        return SampleOut(state="expired", delivery=delivery)
     if store is None:
-        return SampleOut(state="unavailable")
+        return SampleOut(state="unavailable", delivery=delivery)
     seconds = min(LINK_SECONDS, left)
     try:
         url = await store.link(key, now=now, seconds=seconds)
     except Exception:
         log.exception("could not sign a link to a sample")
-        return SampleOut(state="unavailable")
-    return SampleOut(state="available", url=url, url_expires_at=now + timedelta(seconds=seconds))
+        return SampleOut(state="unavailable", delivery=delivery)
+    return SampleOut(
+        state="available", delivery=delivery, url=url, url_expires_at=now + timedelta(seconds=seconds)
+    )
 
 
 def signed_links(store: FolderSamples) -> APIRouter:

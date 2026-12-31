@@ -39,6 +39,8 @@ from sre_agent.db.investigations import (
 from sre_agent.db.jobs import Cancelled, Job, LeaseLost
 from sre_agent.db.pool import CHECKPOINT_SCHEMA, Pool, open_pool
 from sre_agent.db.tenants import Environment
+from sre_agent.model.factory import open_model
+from sre_agent.model.types import ModelClient
 from sre_agent.samples import SampleStore, open_samples
 from sre_agent.settings import Settings
 from sre_agent.telemetry.adapters import open_backend
@@ -77,11 +79,17 @@ class _NoTools:
 
 class Worker:
     def __init__(
-        self, settings: Settings, *, open_tools: OpenTools = open_tools, name: str | None = None
+        self,
+        settings: Settings,
+        *,
+        open_tools: OpenTools = open_tools,
+        name: str | None = None,
+        model: ModelClient | None = None,
     ) -> None:
         self.name = name or f"worker/{socket.gethostname()}/{os.getpid()}"
         self._settings = settings
         self._open_tools = open_tools
+        self._model = model if model is not None else open_model(settings)
         self._stopping = asyncio.Event()
 
     def stop(self) -> None:
@@ -97,7 +105,7 @@ class Worker:
             open_pool(dsn, max_size=most, schema=CHECKPOINT_SCHEMA) as checkpoints,
         ):
             graph = build_graph(AsyncPostgresSaver(checkpoints))
-            desk = _Desk(self.name, self._settings, self._open_tools, pool, graph, samples)
+            desk = _Desk(self.name, self._settings, self._open_tools, pool, graph, samples, self._model)
             log.info("%s is ready for %d investigations at a time", self.name, most)
             await _until(self._stopping.wait(), self._take_jobs(desk, most))
             log.info("%s has stopped", self.name)
@@ -133,6 +141,7 @@ class _Desk:
         pool: Pool,
         graph: Graph,
         samples: SampleStore | None,
+        model: ModelClient | None,
     ) -> None:
         self._name = name
         self._settings = settings
@@ -140,6 +149,7 @@ class _Desk:
         self._pool = pool
         self._graph = graph
         self._samples = samples
+        self._model = model
 
     async def next_job(self) -> Job | None:
         try:
@@ -168,33 +178,16 @@ class _Desk:
         await self.tidy_up(job)
 
     async def _attempt(self, job: Job) -> None:
-        """Up to ``max_attempts`` full tries, then one that only writes up what is stored, then no more."""
-        limit = self._settings.max_attempts
-        if job.attempts > limit + 1:  # the last one died as well
-            await give_up(self._pool, job, self._name, error="repeated_failures")
-            return
-        budget = self._settings.wall_budget_seconds
-        brief = await read_brief(self._pool, job)
-        work = Investigation(
-            alert=brief.alert,
-            inventory=brief.environment.inventory,
-            tools=_NoTools(),
-            ledger=StoredLedger(self._pool, job, self._name, self._samples),
-            started=job.started_at.timestamp(),
-            deadline=time.monotonic() + budget,
-            tool_timeout_s=self._settings.tool_timeout_seconds,
+        await run_attempt(
+            self._pool,
+            job,
+            self._name,
+            self._settings,
+            self._graph,
+            self._samples,
+            self._model,
+            self._open_tools,
         )
-        if job.attempts > limit:
-            await conclude(work, cut_short="repeated_failures")
-            return
-        try:
-            async with asyncio.timeout(budget + GRACE_S) as clock, self._tools(brief.environment) as tools:
-                await investigate(self._graph, replace(work, tools=tools), thread=str(job.id))
-        except TimeoutError:
-            if not clock.expired():
-                raise
-            log.warning("%s ran out of time; writing up what is stored", job.incident_id)
-            await conclude(work, cut_short="time_budget")
 
     async def _after_failure(self, job: Job, error: str) -> None:
         if job.attempts > self._settings.max_attempts:
@@ -237,15 +230,59 @@ class _Desk:
         except Exception:
             log.warning("could not delete old samples; will try again", exc_info=True)
 
-    @asynccontextmanager
-    async def _tools(self, environment: Environment) -> AsyncIterator[ToolClient]:
-        async with AsyncExitStack() as stack:
-            tools: ToolClient = _NoTools()
-            try:
-                tools = await stack.enter_async_context(self._open_tools(environment))
-            except Exception:
-                log.exception("the tools of %s could not be opened", environment.name)
-            yield tools
+
+@asynccontextmanager
+async def _tools_or_no_tools(opener: OpenTools, environment: Environment) -> AsyncIterator[ToolClient]:
+    async with AsyncExitStack() as stack:
+        tools: ToolClient = _NoTools()
+        try:
+            tools = await stack.enter_async_context(opener(environment))
+        except Exception:
+            log.exception("the tools of %s could not be opened", environment.name)
+        yield tools
+
+
+async def run_attempt(
+    pool: Pool,
+    job: Job,
+    worker: str,
+    settings: Settings,
+    graph: Graph,
+    samples: SampleStore | None,
+    model: ModelClient | None,
+    open_tools: OpenTools,
+) -> None:
+    """Run one attempt through the shared investigation path."""
+    limit = settings.max_attempts
+    if job.attempts > limit + 1:  # the last one died as well
+        await give_up(pool, job, worker, error="repeated_failures")
+        return
+    budget = settings.wall_budget_seconds
+    brief = await read_brief(pool, job)
+    work = Investigation(
+        alert=brief.alert,
+        inventory=brief.environment.inventory,
+        tools=_NoTools(),
+        ledger=StoredLedger(pool, job, worker, samples),
+        started=job.started_at.timestamp(),
+        deadline=time.monotonic() + budget,
+        tool_timeout_s=settings.tool_timeout_seconds,
+        model=model,
+    )
+    if job.attempts > limit:
+        await conclude(work, cut_short="repeated_failures")
+        return
+    try:
+        async with (
+            asyncio.timeout(budget + GRACE_S) as clock,
+            _tools_or_no_tools(open_tools, brief.environment) as tools,
+        ):
+            await investigate(graph, replace(work, tools=tools), thread=str(job.id))
+    except TimeoutError:
+        if not clock.expired():
+            raise
+        log.warning("%s ran out of time; writing up what is stored", job.incident_id)
+        await conclude(work, cut_short="time_budget")
 
 
 async def _until(end: Coroutine[Any, Any, object], work: Coroutine[Any, Any, None]) -> None:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -10,9 +10,10 @@ from urllib.parse import urlsplit
 import pytest
 
 from sre_agent.api.app import create_app
+from sre_agent.api.samples import sample_of
 from sre_agent.db.investigations import StoredLedger, begin
 from sre_agent.domain.steps import Outcome, Step
-from sre_agent.samples import SampleStore, open_samples
+from sre_agent.samples import S3Samples, SampleStore, open_samples
 from tests.api.conftest import Api
 from tests.claims import metric
 
@@ -45,6 +46,7 @@ async def observed(api: Api, store: SampleStore | None, sample: str | None = BOD
 async def test_the_link_opens_the_sample_without_a_credential(api: Api, store: SampleStore) -> None:
     sample = (await api.call("GET", await observed(api, store))).json()["sample"]
     assert sample["state"] == "available"
+    assert sample["delivery"] == "api"
     assert datetime.fromisoformat(sample["url_expires_at"]) == api.clock() + timedelta(minutes=5)
     assert f"/{api.acme.id}/" in sample["url"]
     opened = await api.client.get(sample["url"])
@@ -80,7 +82,12 @@ async def test_an_expired_sample_leaves_the_observation_as_it_was(api: Api, stor
     assert datetime.fromisoformat(last["url_expires_at"]) == api.clock() + timedelta(seconds=10)
     api.clock.advance(seconds=10)
     expired = (await api.call("GET", path)).json()
-    assert expired["sample"] == {"state": "expired", "url": None, "url_expires_at": None}
+    assert expired["sample"] == {
+        "state": "expired",
+        "delivery": "api",
+        "url": None,
+        "url_expires_at": None,
+    }
     assert {**expired, "sample": None} == {**fresh, "sample": None}
 
 
@@ -107,6 +114,21 @@ async def test_only_a_folder_adds_a_route_without_a_credential(api: Api) -> None
     with_folder = set(create_app(api.settings).openapi()["paths"])
     without = set(create_app(api.settings.model_copy(update={"samples": None})).openapi()["paths"])
     assert with_folder - without == {"/samples/{key}"}
+
+
+async def test_s3_links_are_marked_for_direct_delivery(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = object.__new__(S3Samples)
+    url = "https://bucket.s3.example.net/sre/sample.json?X-Amz-Signature=abc"
+
+    async def link(key: str, *, now: datetime, seconds: int) -> str:
+        return url
+
+    monkeypatch.setattr(store, "link", link)
+    now = datetime(2026, 12, 30, tzinfo=UTC)
+    sample = await sample_of(store, "tenant/incident/job/0-1.json", now, now, days=7)
+    assert sample is not None
+    assert sample.delivery == "direct"
+    assert sample.url == url
 
 
 async def test_the_link_does_not_name_a_host(api: Api, store: SampleStore) -> None:

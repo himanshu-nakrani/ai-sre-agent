@@ -15,9 +15,11 @@ from sre_agent.db.incidents import Origin, accept_alert, cancel, investigate_aga
 from sre_agent.db.investigations import StoredLedger
 from sre_agent.db.jobs import Cancelled, Job, LeaseLost
 from sre_agent.db.pool import Pool, fetch_all, fetch_one
+from sre_agent.db.reports import InvalidCitationError
 from sre_agent.db.tenants import add_environment, create_tenant
 from sre_agent.domain.alert import Alert
 from sre_agent.domain.inventory import Inventory, Service
+from sre_agent.domain.model_call import ModelCallRecord
 from sre_agent.domain.report import Provenance
 from sre_agent.domain.steps import Evidence, Outcome, Step
 from tests.claims import SPEC, metric
@@ -27,11 +29,21 @@ SHOP = Inventory(services=(Service(name="web"),))
 STEP = Step(tool="metric_window", args={})
 SEEN = Outcome(step=STEP, status="ok", latency_ms=1, observations=metric("web"))
 REPORT = compose(assess(ALERT, SHOP, Evidence(), now=SPEC.end), provenance=Provenance(wall_time_ms=1))
+MODEL_CALL = ModelCallRecord(
+    operation="plan",
+    model_id="m",
+    model_revision="r",
+    served_model="served-r",
+    prompt_revision="p",
+    status="ok",
+    call_key="call-1",
+)
 
 WRITES: dict[str, Callable[[Pool, Job], Awaitable[None]]] = {
     "plan": lambda pool, job: StoredLedger(pool, job, "w1").plan([STEP], 1),
     "save": lambda pool, job: StoredLedger(pool, job, "w1").save(0, 1, SEEN),
     "conclude": lambda pool, job: StoredLedger(pool, job, "w1").conclude(REPORT, None),
+    "model_call": lambda pool, job: StoredLedger(pool, job, "w1").record_model_call(MODEL_CALL),
     "postpone": lambda pool, job: worker.postpone(pool, job, "w1", delay_seconds=1, error="X"),
     "hand_back": lambda pool, job: worker.hand_back(pool, job, "w1"),
 }
@@ -54,7 +66,9 @@ async def begun(pool: Pool) -> tuple[UUID, Job]:
 
 async def everything(pool: Pool) -> list[object]:
     async with pool.connection() as conn:
-        tables = ("incidents", "jobs_outbox", "tool_calls", "observations", "reports", "events")
+        tables = (
+            "incidents", "jobs_outbox", "tool_calls", "observations", "reports", "model_calls", "events"
+        )
         return [await fetch_all(conn, f"SELECT * FROM {name} ORDER BY 1, 2") for name in tables]  # type: ignore[arg-type]
 
 
@@ -85,6 +99,33 @@ async def test_a_cancelled_job_accepts_no_more_work(pool: Pool, name: str) -> No
             conn, "SELECT i.state AS incident, j.state AS job FROM incidents i, jobs_outbox j"
         )
     assert row == {"incident": "cancelled", "job": "cancelled"}
+
+
+async def test_logical_model_call_is_recorded_only_once(pool: Pool) -> None:
+    _, job = await begun(pool)
+    ledger = StoredLedger(pool, job, "w1")
+    await ledger.record_model_call(MODEL_CALL)
+    await ledger.record_model_call(MODEL_CALL)
+
+    async with pool.connection() as conn:
+        rows = await fetch_all(conn, "SELECT call_key, served_model FROM model_calls")
+        events = await fetch_one(conn, "SELECT count(*) AS n FROM events WHERE type = 'model.called'")
+    assert rows == [{"call_key": "call-1", "served_model": "served-r"}]
+    assert events == {"n": 1}
+
+
+async def test_report_citations_must_resolve_in_the_same_investigation(pool: Pool) -> None:
+    _, job = await begun(pool)
+    invalid = REPORT.model_copy(
+        update={"state": "complete", "suspected_service": "web", "evidence_ids": ("ev_9999",)}
+    )
+
+    with pytest.raises(InvalidCitationError, match="ev_9999"):
+        await StoredLedger(pool, job, "w1").conclude(invalid, None)
+
+    async with pool.connection() as conn:
+        assert await fetch_one(conn, "SELECT count(*) AS n FROM reports") == {"n": 0}
+        assert await fetch_one(conn, "SELECT state FROM incidents") == {"state": "running"}
 
 
 async def test_a_second_look_that_learns_less_keeps_what_was_known(pool: Pool) -> None:

@@ -9,6 +9,7 @@ from uuid import UUID
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints
 
 from sre_agent.api.auth import Permission
+from sre_agent.db.reviews import Outcome as ReviewOutcome
 from sre_agent.db.tenants import Role
 from sre_agent.domain.alert import Severity
 from sre_agent.domain.observation import ObservationVerdict, Source
@@ -23,6 +24,7 @@ Name = Annotated[
 Line = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200, pattern=_PRINTABLE)
 ]
+Note = Annotated[str, StringConstraints(pattern=r"^[^\x00]*$")]
 
 
 class _In(BaseModel):
@@ -70,6 +72,7 @@ class Environments(BaseModel):
 class IncidentSummary(BaseModel):
     incident_id: UUID
     environment: str
+    telemetry_adapter: str
     fingerprint: str
     service_hint: str
     affected_route: str | None
@@ -87,6 +90,36 @@ class IncidentSummary(BaseModel):
 class IncidentList(BaseModel):
     incidents: list[IncidentSummary]
     total: int  # how many match, however many are shown
+
+
+class _ReviewFields(_In):
+    outcome: ReviewOutcome
+    final_service_label: Name | None = None
+    handover_note: Note | None = None
+
+
+class ReviewIn(_ReviewFields):
+    report_revision: int = Field(ge=1)
+
+
+class ReviewEdit(_ReviewFields):
+    pass
+
+
+class ReviewOut(BaseModel):
+    review_id: UUID
+    incident_id: UUID
+    report_revision: int
+    reviewer_id: str
+    outcome: ReviewOutcome
+    final_service_label: str | None
+    handover_note: str | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class ReviewList(BaseModel):
+    reviews: list[ReviewOut]
 
 
 class ChangeOut(BaseModel):
@@ -115,6 +148,7 @@ class SampleOut(BaseModel):
     """The traces an observation was computed from. They expire; the observation does not."""
 
     state: Literal["available", "expired", "unavailable"]
+    delivery: Literal["api", "direct"] = "api"
     url: str | None = Field(
         default=None, description="Absolute, or relative to this API. Needs no credential."
     )

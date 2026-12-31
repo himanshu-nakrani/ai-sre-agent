@@ -13,6 +13,7 @@ import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 import httpx
 import psycopg
@@ -20,8 +21,10 @@ import pytest
 from mcp import Client, StdioServerParameters
 from psycopg.rows import dict_row
 
+from sre_agent import cli
 from sre_agent.cli import main
 from sre_agent.domain.windows import WindowSpec
+from sre_agent.evals.demo import DemoError, DemoPair
 from sre_agent.telemetry.replay import load_case
 from sre_agent.tools.service import TOOLS, ToolService
 from tests.shop import write_shop
@@ -60,7 +63,7 @@ def test_migrate_says_what_it_applied(
 ) -> None:
     monkeypatch.setenv("SRE_DATABASE_URL", empty_dsn)
     assert main(["migrate"]) == 0
-    assert capsys.readouterr().out == "applied 0001_init\n"
+    assert capsys.readouterr().out == "applied 0001_init, 0002_reviews, 0003_model_and_audit\n"
     assert main(["migrate"]) == 0
     assert capsys.readouterr().out == "the database is up to date\n"
 
@@ -307,3 +310,114 @@ def test_an_alert_sent_over_http_becomes_a_report(
         process.send_signal(signal.SIGTERM)
     assert worker.wait(10) == 0
     assert api.wait(10) == -signal.SIGTERM, "uvicorn shuts down in order, then passes the signal on"
+
+
+def demo_command(tmp_path: Path) -> list[str]:
+    return [
+        "demo",
+        "pair",
+        "--failure-environment",
+        "failure",
+        "--failure-folder",
+        str(tmp_path / "failure"),
+        "--unreachable-environment",
+        "unreachable",
+        "--unreachable-folder",
+        str(tmp_path / "unreachable"),
+    ]
+
+
+def test_demo_pair_cli_prints_verified_incident_ids_without_exposing_the_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("SRE_API_KEY", "api-secret")
+    http: dict[str, Any] = {}
+    captured: dict[str, Any] = {}
+    pair = DemoPair(
+        run_id="demo-run",
+        failure_incident_id=UUID("12345678-1234-5678-1234-567812345678"),
+        unreachable_incident_id=UUID("87654321-4321-8765-4321-876543218765"),
+        failure_service="payment",
+        unreachable_service="payment",
+    )
+
+    class Client:
+        def __init__(self, **kwargs: Any) -> None:
+            http.update(kwargs)
+
+        async def __aenter__(self) -> Client:
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+    async def replay(client: Any, **kwargs: Any) -> DemoPair:
+        captured.update(kwargs)
+        return pair
+
+    monkeypatch.setattr(cli.httpx, "AsyncClient", Client)
+    monkeypatch.setattr(cli, "replay_pair", replay)
+    command = [
+        *demo_command(tmp_path),
+        "--base-url",
+        "http://example.test",
+        "--timeout-seconds",
+        "7",
+        "--run-id",
+        "demo-run",
+    ]
+    assert main(command) == 0
+
+    said = capsys.readouterr()
+    assert said.err == ""
+    assert json.loads(said.out) == pair.json()
+    assert said.out == json.dumps(pair.json(), indent=2) + "\n"
+    assert http == {"base_url": "http://example.test", "timeout": 7.0}
+    assert captured == {
+        "failure_environment": "failure",
+        "failure_folder": tmp_path / "failure",
+        "unreachable_environment": "unreachable",
+        "unreachable_folder": tmp_path / "unreachable",
+        "api_key": "api-secret",
+        "run_id": "demo-run",
+        "timeout_seconds": 7.0,
+    }
+    assert "api-secret" not in said.out + said.err
+
+
+def test_demo_pair_cli_help_describes_blind_folders_and_verification_limits(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as stopped:
+        main(["demo", "pair", "--help"])
+    assert stopped.value.code == 0
+    said = " ".join(capsys.readouterr().out.split())
+    assert "blind recording backing the corresponding environment" in said
+    assert "verifies the replay adapter" in said
+    assert "application_error/connectivity" in said
+    assert "cannot prove a host path matches the environment config" in said
+
+
+def test_demo_pair_cli_reports_key_timeout_and_verification_errors_without_a_traceback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("SRE_API_KEY", raising=False)
+    monkeypatch.setattr(cli, "replay_pair", lambda *args, **kwargs: pytest.fail("called without a key"))
+    assert main(demo_command(tmp_path)) == 1
+    said = capsys.readouterr()
+    assert "SRE_API_KEY" in said.err
+    assert "Traceback" not in said.err
+
+    monkeypatch.setenv("SRE_API_KEY", "api-secret")
+    assert main([*demo_command(tmp_path), "--timeout-seconds", "0"]) == 1
+    assert "timeout-seconds must be positive" in capsys.readouterr().err
+
+    async def wrong_pair(*args: Any, **kwargs: Any) -> DemoPair:
+        raise DemoError("paymentFailure produced 'connectivity', expected 'application_error'")
+
+    monkeypatch.setattr(cli, "replay_pair", wrong_pair)
+    assert main(demo_command(tmp_path)) == 1
+    said = capsys.readouterr()
+    assert "expected 'application_error'" in said.err
+    assert "Traceback" not in said.err
+    assert "api-secret" not in said.out + said.err

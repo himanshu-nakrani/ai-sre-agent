@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import json
 import logging
+import os
 import sys
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
@@ -13,6 +14,7 @@ from pathlib import Path
 from typing import Any, get_args
 from uuid import UUID
 
+import httpx
 import psycopg
 import uvicorn
 from mcp import stdio_server
@@ -32,13 +34,18 @@ from sre_agent.db.tenants import (
     revoke_key,
 )
 from sre_agent.domain.inventory import Inventory
+from sre_agent.evals.arms import EvalConfigError
+from sre_agent.evals.demo import DemoError, DemoPair, replay_pair
 from sre_agent.evals.export import ExportError, LeakError, export_split
 from sre_agent.evals.guard import REPO, Guard, LockedSplitError
+from sre_agent.evals.latency import CaseAlert, LatencyReport, measure_latency
 from sre_agent.evals.predictions import latest_run, read_predictions
-from sre_agent.evals.run import ARMS, run_split
+from sre_agent.evals.run import ARMS, blind_folders, run_split
 from sre_agent.evals.score import ScoringError, load_key, render, score
-from sre_agent.settings import Settings
+from sre_agent.model.factory import model_map, open_model
+from sre_agent.settings import ModelSettings, Settings
 from sre_agent.telemetry.adapters import check_settings
+from sre_agent.telemetry.replay import load_case
 from sre_agent.worker.main import open_server, serve
 
 
@@ -53,8 +60,11 @@ _SAFE_TO_PRINT = (
     ExportError,
     LeakError,
     ScoringError,
+    EvalConfigError,
+    DemoError,
     OSError,
     psycopg.Error,
+    httpx.HTTPError,
 )
 
 
@@ -76,6 +86,7 @@ def _parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(required=True, metavar="command")
     _add_product(commands)
     _add_administration(commands)
+    _add_demonstration(commands)
     _add_evaluation(commands)
     return parser
 
@@ -99,6 +110,53 @@ def _add_product(commands: Any) -> None:
     command.add_argument("--tenant", required=True)
     command.add_argument("--environment", required=True)
     command.set_defaults(run=lambda args: asyncio.run(_mcp(args)))
+
+
+def _add_demonstration(commands: Any) -> None:
+    demo = commands.add_parser("demo", help="create verified canonical replay demonstrations").add_subparsers(
+        required=True
+    )
+    pair = demo.add_parser(
+        "pair",
+        description=(
+            "Each folder must be the blind recording backing the corresponding environment. The command "
+            "verifies the replay adapter and expected application_error/connectivity outcomes; it cannot "
+            "prove a host path matches the environment config."
+        ),
+        help="investigate and verify the canonical failure/unreachable pair",
+    )
+    pair.add_argument("--failure-environment", required=True)
+    pair.add_argument("--failure-folder", type=Path, required=True)
+    pair.add_argument("--unreachable-environment", required=True)
+    pair.add_argument("--unreachable-folder", type=Path, required=True)
+    pair.add_argument("--base-url", default="http://127.0.0.1:8000")
+    pair.add_argument("--timeout-seconds", type=float, default=90.0)
+    pair.add_argument("--run-id")
+    pair.set_defaults(run=_demo_pair)
+
+
+def _demo_pair(args: argparse.Namespace) -> None:
+    if args.timeout_seconds <= 0:
+        raise Refused("timeout-seconds must be positive")
+    api_key = os.environ.get("SRE_API_KEY")
+    if not api_key:
+        raise Refused("SRE_API_KEY: Field required")
+    pair = asyncio.run(_replay_pair(args, api_key))
+    print(json.dumps(pair.json(), indent=2))
+
+
+async def _replay_pair(args: argparse.Namespace, api_key: str) -> DemoPair:
+    async with httpx.AsyncClient(base_url=args.base_url, timeout=args.timeout_seconds) as client:
+        return await replay_pair(
+            client,
+            failure_environment=args.failure_environment,
+            failure_folder=args.failure_folder,
+            unreachable_environment=args.unreachable_environment,
+            unreachable_folder=args.unreachable_folder,
+            api_key=api_key,
+            run_id=args.run_id,
+            timeout_seconds=args.timeout_seconds,
+        )
 
 
 def _migrate(args: argparse.Namespace) -> None:
@@ -128,6 +186,18 @@ def _settings() -> Settings:
         return Settings()
     except ValidationError as e:
         raise Refused("; ".join(f"SRE_{where.upper()}: {what}" for where, what in _problems(e))) from None
+
+
+def _model_settings() -> ModelSettings:
+    """Load provider configuration without requiring application or database settings."""
+    try:
+        return ModelSettings()
+    except ValidationError as e:
+        raise Refused("; ".join(f"SRE_{where.upper()}: {what}" for where, what in _problems(e))) from None
+
+
+def _configured_model_map() -> dict[str, str]:
+    return model_map(_model_settings())
 
 
 def _problems(e: ValidationError) -> list[tuple[str, str]]:
@@ -268,12 +338,27 @@ def _add_evaluation(commands: Any) -> None:
     run.add_argument(
         "--reason", help="required on the locked split if the arm, or other code, ran there before"
     )
+    run.add_argument("--concurrency", type=int, default=1)
+    run.add_argument("--database-url", help="Postgres for the agent arm (or SRE_DATABASE_URL)")
     run.set_defaults(run=_run)
 
     scoring = evals.add_parser("score", help="score the latest run of each arm against the sealed key")
     scoring.set_defaults(run=_score)
 
-    for command in (export, run, scoring):
+    latency = evals.add_parser("latency", help="measure accepted alerts through the real HTTP API")
+    latency.add_argument(
+        "--environment",
+        required=True,
+        help="environment name, or a template containing {case} for per-case replay environments",
+    )
+    latency.add_argument("--base-url", default="http://127.0.0.1:8000")
+    latency.add_argument("--concurrency", type=int, default=5)
+    latency.add_argument("--timeout-seconds", type=float, default=90.0)
+    latency.add_argument("--reason", help="required for a repeated locked measurement")
+    latency.add_argument("--out", type=Path, help="override the JSON artifact path")
+    latency.set_defaults(run=_latency)
+
+    for command in (export, run, scoring, latency):
         command.add_argument("--split", choices=["dev", "locked"], default="dev")
         command.add_argument("--data", type=Path, default=REPO / ".data")
     run.add_argument("--arm", choices=sorted(ARMS), required=True)
@@ -281,7 +366,7 @@ def _add_evaluation(commands: Any) -> None:
 
 
 def _freeze(args: argparse.Namespace) -> None:
-    record = Guard().freeze(args.note, models={})
+    record = Guard().freeze(args.note, models=_configured_model_map())
     print(f"froze source {record['fingerprint'][:12]} at commit {record['commit'][:12]}")
 
 
@@ -291,8 +376,113 @@ def _export(args: argparse.Namespace) -> None:
 
 
 def _run(args: argparse.Namespace) -> None:
-    path = asyncio.run(run_split(args.arm, args.split, args.data, guard=Guard(), reason=args.reason))
+    settings = None if args.arm == "deviation" else _model_settings()
+    model = None if settings is None else open_model(settings)
+    database_url = None
+    if args.arm == "agent":
+        database_url = args.database_url or os.environ.get("SRE_DATABASE_URL")
+        if not database_url:
+            raise Refused("SRE_DATABASE_URL: Field required")
+    path = asyncio.run(
+        run_split(
+            args.arm,
+            args.split,
+            args.data,
+            guard=Guard(),
+            reason=args.reason,
+            model=model,
+            model_settings=settings,
+            database_url=database_url,
+            concurrency=args.concurrency,
+        )
+    )
     print(f"wrote {path}")
+
+
+def _latency(args: argparse.Namespace) -> None:
+    if not 1 <= args.concurrency <= 20:
+        raise Refused("concurrency must be between 1 and 20")
+    if args.timeout_seconds <= 0:
+        raise Refused("timeout-seconds must be positive")
+    api_key = os.environ.get("SRE_API_KEY")
+    if not api_key:
+        raise Refused("SRE_API_KEY: Field required")
+    report, out = asyncio.run(_measure_latency(args, api_key))
+    print(report.render())
+    print(f"wrote {out}")
+
+
+async def _measure_latency(args: argparse.Namespace, api_key: str) -> tuple[LatencyReport, Path]:
+    guard = Guard()
+    models = _configured_model_map()
+    folders = blind_folders(args.split, args.data, guard=guard, models=models)
+    alerts = [
+        CaseAlert(
+            folder.name,
+            load_case(folder).alert,
+            environment=(
+                args.environment.replace("{case}", folder.name) if "{case}" in args.environment else None
+            ),
+        )
+        for folder in folders
+    ]
+    run_id = guard.open_run(args.split, "latency", models=models, reason=args.reason)
+    report: LatencyReport | None = None
+    try:
+        async with httpx.AsyncClient(base_url=args.base_url, timeout=args.timeout_seconds) as client:
+            report = await measure_latency(
+                client,
+                environment=args.environment,
+                alerts=alerts,
+                api_key=api_key,
+                concurrency=args.concurrency,
+                timeout_seconds=args.timeout_seconds,
+                run_id=run_id,
+            )
+        out = args.out or (
+            args.data
+            / "runs"
+            / args.split
+            / "latency"
+            / f"{datetime.now(UTC):%Y%m%dT%H%M%S}-{run_id}.json"
+        )
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(_latency_artifact(report), indent=2, sort_keys=True) + "\n")
+        return report, out
+    finally:
+        outcome = f"finished {report.submitted} cases" if report is not None else "measurement stopped"
+        guard.close_run(run_id, outcome)
+
+
+def _latency_artifact(report: LatencyReport) -> dict[str, Any]:
+    """JSON-safe results only: incident UUIDs are strings and credentials are never included."""
+    return {
+        "run_id": report.run_id,
+        "concurrency": report.concurrency,
+        "p95_ms": report.p95_ms,
+        "counts": {
+            "submitted": report.submitted,
+            "accepted": report.accepted,
+            "succeeded": report.succeeded,
+            "failed": report.failed,
+            "not_attempted": report.not_attempted,
+            "intake_failed": report.intake_failed,
+        },
+        "gate_status": report.gate_status,
+        "results": [
+            {
+                "case_id": result.case_id,
+                "incident_id": None if result.incident_id is None else str(result.incident_id),
+                "wall_ms": result.wall_ms,
+                "report_saved": result.report_saved,
+                "state": result.state,
+                "attempted": result.attempted,
+                "accepted": result.accepted,
+                "error": result.error,
+            }
+            for result in report.results
+        ],
+    }
 
 
 def _score(args: argparse.Namespace) -> None:

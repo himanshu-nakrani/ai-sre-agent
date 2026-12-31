@@ -8,12 +8,12 @@ import polars as pl
 import pytest
 
 from sre_agent.evals import run
+from sre_agent.evals.arms import ArmContext
 from sre_agent.evals.export import export_split
 from sre_agent.evals.guard import Guard, LockedSplitError
 from sre_agent.evals.predictions import Prediction, read_predictions
 from sre_agent.evals.run import run_split
 from sre_agent.evals.split import cases
-from sre_agent.telemetry.replay import ReplayCase
 from tests.builders import log, logs, metrics, span, spans
 from tests.evals import archive
 from tests.evals.conftest import save
@@ -48,6 +48,12 @@ async def test_baseline_one_names_the_service_without_ever_seeing_a_label(tmp_pa
     for p in found:
         assert (p.state, p.suspected_service, p.arm) == ("complete", "cart", "deviation")
         assert p.tool_calls == 4
+        assert [(call.tool, call.round) for call in p.trajectory] == [
+            ("metric_window", 1),
+            ("trace_sample", 1),
+            ("search_logs", 1),
+            ("list_changes", 1),
+        ]
         assert p.failed_sources == []
         assert p.cost_usd == 0
     assert not (tmp_path / "sealed").exists(), "running never opens the key"
@@ -88,11 +94,11 @@ async def test_a_wrong_key_does_not_change_an_answer(tmp_path: Path) -> None:
 async def test_a_crash_is_a_miss_that_took_as_long_as_it_took(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async def fragile(case: ReplayCase, case_id: str, run_id: str) -> Prediction:
-        if case_id == "case_a":
+    async def fragile(context: ArmContext) -> Prediction:
+        if context.case_id == "case_a":
             await asyncio.sleep(0.2)
             raise RuntimeError("the text may say anything")
-        return await run.deviation(case, case_id, run_id)
+        return await run.deviation(context)
 
     monkeypatch.setattr(run, "ARMS", {"fragile": fragile})
     for name in ("case_a", "case_b"):

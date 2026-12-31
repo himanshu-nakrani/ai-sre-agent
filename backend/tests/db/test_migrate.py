@@ -17,11 +17,12 @@ SPEC_TABLES = {
     "jobs_outbox",
     "events",
     "reviewed_case_embeddings",
+    "model_calls",
 }
 
 
 async def test_migrating_twice_changes_nothing(empty_dsn: str) -> None:
-    assert await migrate(empty_dsn) == ["0001_init"]
+    assert await migrate(empty_dsn) == ["0001_init", "0002_reviews", "0003_model_and_audit"]
     assert await migrate(empty_dsn) == []
     with psycopg.connect(empty_dsn) as conn:
         tables = {r[0] for r in conn.execute("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")}
@@ -60,7 +61,9 @@ def test_every_table_with_tenant_data_is_keyed_by_tenant(dsn: str) -> None:
         assert first_key_column[table] == "tenant_id", table
 
 
-@pytest.mark.parametrize("table", ["events", "tool_calls", "observations", "reports", "hypotheses"])
+@pytest.mark.parametrize(
+    "table", ["events", "tool_calls", "observations", "reports", "hypotheses", "model_calls"]
+)
 def test_history_cannot_be_rewritten(dsn: str, table: str) -> None:
     with psycopg.connect(dsn) as conn, pytest.raises(psycopg.errors.RaiseException, match="append-only"):
         conn.execute(f"UPDATE {table} SET tenant_id = tenant_id")

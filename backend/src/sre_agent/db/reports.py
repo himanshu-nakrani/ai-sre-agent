@@ -13,20 +13,26 @@ from sre_agent.db.pool import Conn, fetch_all, fetch_one
 from sre_agent.domain.report import Report
 
 
+class InvalidCitationError(ValueError):
+    """A report cited an observation outside the investigation that produced it."""
+
+
 async def save_report(conn: Conn, job: Job, report: Report) -> int:
     """Write the job's one report. The caller holds the job. A second report for a job is an error."""
     made = report.provenance
+    await _check_citations(conn, job, report)
     row = await fetch_one(
         conn,
         "INSERT INTO reports (tenant_id, incident_id, revision, job_id, state, suspected_service, "
         "failure_mode, hypothesis, fault_start, fault_end, evidence_ids, counter_evidence_ids, alternatives, "
         "next_check, failed_sources, cut_short, warnings, candidates, data_as_of, model_id, model_revision, "
-        "prompt_revision, wall_time_ms, tool_failures, token_usage, cost_usd) "
+        "served_model, prompt_revision, wall_time_ms, tool_failures, token_usage, cost_usd, model_calls) "
         "SELECT %(tenant)s, %(incident)s, "
         "(SELECT count(*) + 1 FROM reports WHERE tenant_id = %(tenant)s AND incident_id = %(incident)s), "
         "%(job)s, %(state)s, %(suspect)s, %(mode)s, %(hypothesis)s, %(start)s, %(end)s, %(evidence)s, "
         "%(counter)s, %(alternatives)s, %(next)s, %(failed)s, %(cut)s, %(warnings)s, %(candidates)s, "
-        "%(as_of)s, %(model)s, %(model_revision)s, %(prompt)s, %(wall)s, %(failures)s, %(tokens)s, %(cost)s "
+        "%(as_of)s, %(model)s, %(model_revision)s, %(served)s, %(prompt)s, %(wall)s, %(failures)s, "
+        "%(tokens)s, %(cost)s, %(calls)s "
         "RETURNING revision",
         {
             "tenant": job.tenant_id,
@@ -49,11 +55,13 @@ async def save_report(conn: Conn, job: Job, report: Report) -> int:
             "as_of": report.data_as_of,
             "model": made.model_id,
             "model_revision": made.model_revision,
+            "served": made.served_model,
             "prompt": made.prompt_revision,
             "wall": made.wall_time_ms,
             "failures": Jsonb([f.model_dump() for f in made.tool_failures]),
             "tokens": Jsonb(made.token_usage),
             "cost": made.cost_usd,
+            "calls": Jsonb([call.model_dump(mode="json") for call in made.model_calls]),
         },
     )
     assert row is not None
@@ -82,6 +90,26 @@ async def save_report(conn: Conn, job: Job, report: Report) -> int:
             ],
         )
     return revision
+
+
+async def _check_citations(conn: Conn, job: Job, report: Report) -> None:
+    cited = set(report.evidence_ids) | set(report.counter_evidence_ids)
+    for hypothesis in report.hypotheses:
+        cited.update(hypothesis.evidence_ids)
+        cited.update(hypothesis.counter_evidence_ids)
+    if not cited:
+        return
+    rows = await fetch_all(
+        conn,
+        "SELECT evidence_id FROM observations WHERE tenant_id = %s AND incident_id = %s AND job_id = %s "
+        "AND evidence_id = ANY(%s)",
+        (job.tenant_id, job.incident_id, job.id, sorted(cited)),
+    )
+    found = {row["evidence_id"] for row in rows}
+    if missing := sorted(cited - found):
+        raise InvalidCitationError(
+            f"report cites observations outside this investigation: {', '.join(missing)}"
+        )
 
 
 async def report_of_job(conn: Conn, job: Job) -> int | None:
@@ -145,9 +173,11 @@ _PROVENANCE = (
     "tool_failures",
     "model_id",
     "model_revision",
+    "served_model",
     "prompt_revision",
     "token_usage",
     "cost_usd",
+    "model_calls",
 )
 
 

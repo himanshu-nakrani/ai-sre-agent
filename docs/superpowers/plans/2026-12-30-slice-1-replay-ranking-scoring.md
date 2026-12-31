@@ -43,12 +43,12 @@ compare windows and rank services. A runner writes label-free predictions, and a
 - `compare(values: Sequence[float | None], samples: Sequence[int], spec, margin, *, min_samples: int) -> Comparison`
 - `Comparison(verdict: Literal["deviating","healthy","insufficient"], baseline, incident, peak, first: int | None, last: int | None, run: int, baseline_buckets, incident_buckets, samples, partial: bool, notes: tuple[str, ...])`
 
-- [ ] **Step 1: Tests**: three consecutive exceedances deviate and two do not; an unusable bucket breaks a run; a run
+- [x] **Step 1: Tests**: three consecutive exceedances deviate and two do not; an unusable bucket breaks a run; a run
   may start before the onset but must touch the incident window; relative and absolute margins are both required; zero
   baseline; fewer than 5 baseline or 3 incident buckets is `insufficient`; 14 of 30 baseline buckets is `partial`;
   hypothesis: scaling a flat series never deviates, and adding a decrease never deviates.
-- [ ] **Step 2:** `uv run pytest tests/domain/test_windows.py` fails on import.
-- [ ] **Step 3:** Implement. **Step 4:** tests pass.
+- [x] **Step 2:** `uv run pytest tests/domain/test_windows.py` fails on import.
+- [x] **Step 3:** Implement. **Step 4:** tests pass.
 
 ### Task 2: Telemetry summaries (shared by replay and live)
 
@@ -60,11 +60,11 @@ compare windows and rank services. A runner writes label-free predictions, and a
 - pydantic results `MetricWindow`, `TraceSample`, `LogSearch`, `ChangeList`, each with `start, end, step, data_until`
 - `summarise_metrics`, `summarise_spans`, `summarise_logs`: pure, frame in, result out
 
-- [ ] **Step 1: Tests** on hand-built frames: per-bucket sample counts; gap = client − matched server duration; an error
+- [x] **Step 1: Tests** on hand-built frames: per-bucket sample counts; gap = client − matched server duration; an error
   is counted at the deepest errored span; a client error with no errored server span is an edge error; self time is
   withheld when the service has parentless client spans; unmatched calls are counted; log templates mask ids and numbers;
   RPC-failure lines are classed `dependency`.
-- [ ] **Step 2:** fails on import. **Step 3:** Implement. **Step 4:** passes.
+- [x] **Step 2:** fails on import. **Step 3:** Implement. **Step 4:** passes.
 
 ### Task 3: Observations and ranking
 
@@ -77,10 +77,10 @@ compare windows and rank services. A runner writes label-free predictions, and a
 - `rank(observations, spec, *, failed_sources=frozenset(), weights=WEIGHTS) -> list[Candidate]`
 - `Candidate(service, score, terms, first, supporting, counter, propagated_from, failure_mode)`
 
-- [ ] **Step 1: Tests**: the shared vertex of failing edges wins over its callees; a caller whose only failing edge is to
+- [x] **Step 1: Tests**: the shared vertex of failing edges wins over its callees; a caller whose only failing edge is to
   the culprit is propagated; payment error origin beats checkout and frontend; a change adds 0 to every score; a service
   with no deviation is not a candidate; ranking does not depend on observation order (hypothesis).
-- [ ] **Step 2:** fails. **Step 3:** Implement. **Step 4:** passes.
+- [x] **Step 2:** fails. **Step 3:** Implement. **Step 4:** passes.
 
 ### Task 4: Blind export and sealed key
 
@@ -91,10 +91,10 @@ compare windows and rank services. A runner writes label-free predictions, and a
 - `export_split(archive, out, split)`; `alert_for(case_id, inject_time) -> dict`
 - `guard.require(split)`, `guard.freeze(note)`, `guard.record_run(split, arm)`; `LockedSplitError`
 
-- [ ] **Step 1: Tests** against a tiny synthetic archive: stray `multi-source-data` is ignored; null `time` rows are
+- [x] **Step 1: Tests** against a tiny synthetic archive: stray `multi-source-data` is ignored; null `time` rows are
   dropped; missing `_error`, `_diskio` and `log_template` columns are tolerated; no blind file contains a fault name, the
   injection time or an archive path; locked export raises `LockedSplitError` without a freeze and after a source change.
-- [ ] **Step 2:** fails. **Step 3:** Implement. **Step 4:** passes. **Step 5:** export dev and check 30 cases.
+- [x] **Step 2:** fails. **Step 3:** Implement. **Step 4:** passes. **Step 5:** export dev and check 30 cases.
 
 ### Task 5: Replay backend, runner and scorer
 
@@ -105,9 +105,9 @@ compare windows and rank services. A runner writes label-free predictions, and a
 - `sre-agent eval export|run|score --split dev --arm deviation`
 - predictions JSONL `{case_id, arm, suspected_service, state, candidates, wall_ms}`; the scorer adds labels
 
-- [ ] **Step 1: Tests**: an absent file raises `SourceUnavailable`; abstention scores as a miss and stays in the
+- [x] **Step 1: Tests**: an absent file raises `SourceUnavailable`; abstention scores as a miss and stays in the
   denominator; a missing prediction is an error, not a skip; Wilson interval and per-fault denominators are reported;
   no module outside `evals` and `cli` imports `evals`.
-- [ ] **Step 2:** fails. **Step 3:** Implement. **Step 4:** passes.
-- [ ] **Step 5:** `uv run sre-agent eval run --split dev --arm deviation && uv run sre-agent eval score --split dev --arm deviation`
+- [x] **Step 2:** fails. **Step 3:** Implement. **Step 4:** passes.
+- [x] **Step 5:** `uv run sre-agent eval run --split dev --arm deviation && uv run sre-agent eval score --split dev --arm deviation`
   prints a 30-case table. This is the slice's exit criterion.

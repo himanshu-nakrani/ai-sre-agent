@@ -7,12 +7,12 @@ import pytest
 from tests.api.conftest import Api
 
 
-async def test_the_queue_is_severity_first_then_newest(api: Api) -> None:
+async def test_the_queue_is_severity_first_then_oldest(api: Api) -> None:
     for fingerprint, severity in [("a", "low"), ("b", "critical"), ("c", "high"), ("d", "critical")]:
         await api.alert(fingerprint=fingerprint, severity=severity)
         api.clock.advance(minutes=1)
     body = (await api.call("GET", "/v1/incidents")).json()
-    assert [i["fingerprint"] for i in body["incidents"]] == ["d", "b", "c", "a"]
+    assert [i["fingerprint"] for i in body["incidents"]] == ["b", "d", "c", "a"]
     assert body["total"] == 4
 
 
@@ -28,10 +28,10 @@ async def test_the_queue_can_be_filtered_and_paged(api: Api) -> None:
         body = (await api.call("GET", f"/v1/incidents?{query}")).json()
         return [i["fingerprint"] for i in body["incidents"]], body["total"]
 
-    assert await fingerprints("environment=lab-shop-1") == (["c", "b", "a"], 3)
-    assert await fingerprints("state=cancelled") == (["c"], 1)
-    assert await fingerprints("state=queued&state=cancelled&environment=lab-shop-2") == (["c", "b", "a"], 3)
-    assert await fingerprints("environment=lab-shop-1&limit=2&offset=1") == (["b", "a"], 3)
+    assert await fingerprints("environment=lab-shop-1") == (["a", "b", "c"], 3)
+    assert await fingerprints("state=cancelled") == (["a"], 1)
+    assert await fingerprints("state=queued&state=cancelled&environment=lab-shop-2") == (["a", "b", "c"], 3)
+    assert await fingerprints("environment=lab-shop-1&limit=2&offset=1") == (["b", "c"], 3)
     assert (await api.call("GET", "/v1/incidents?state=done")).status_code == 422
     assert (await api.call("GET", "/v1/incidents?limit=1000")).status_code == 422
 
@@ -53,6 +53,7 @@ async def test_an_incident_reads_as_the_spec_describes(api: Api) -> None:
     }
     assert {name: body[name] for name in expected} == expected
     assert body["onset_at"] == "2026-12-29T03:00:00Z", "times are UTC wherever the server runs"
+    assert body["telemetry_adapter"] == "none"
 
 
 async def test_another_tenants_incident_does_not_exist(api: Api) -> None:

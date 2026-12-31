@@ -1,0 +1,10 @@
+{
+  "Rules": [
+    {
+      "ID": "expire-redacted-trace-samples",
+      "Status": "Enabled",
+      "Filter": { "Prefix": "trace-samples/" },
+      "Expiration": { "Days": 7 }
+    }
+  ]
+}

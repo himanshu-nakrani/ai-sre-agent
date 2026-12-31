@@ -74,28 +74,50 @@ def compose(
     provenance: Provenance,
     cut_short: CutShort | None = None,
     draft: Draft | None = None,
+    citation_failed: bool = False,
 ) -> Report:
     """The report for an assessment, worded by ``draft`` or, without one, by the templates below."""
     words = draft or plain(found)
     leader = found.leader
+    warnings = found.warnings
+    if citation_failed:
+        leader = None
+        words = Draft(
+            hypothesis="Citation review could not verify the explanation, so this report names no service.",
+            hypotheses=(),
+            alternatives=(found.next_check.query,),
+        )
+        warnings = (*warnings, "Citation review failed after one regeneration; the report abstains.")
+        cut_short = cut_short or "model_unavailable"
     state: ReportState = "insufficient_evidence"
-    cited = tuple(o for c in found.contenders for o in c.supporting)
+    cited_ids = _ids(o for c in found.contenders for o in c.supporting)
+    counter_ids: tuple[str, ...] = ()
     if leader is not None:
         state = "partial" if cut_short else "complete"
-        cited = _supporting(found)
+        cited_ids = _ids(_supporting(found))
+        counter_ids = _ids(leader.counter)
+        first = (
+            next((h for h in words.hypotheses if h.rank == 1), None) if draft is not None else None
+        )
+        if first is not None:
+            cited_ids = first.evidence_ids
+            counter_ids = first.counter_evidence_ids
+    if citation_failed:
+        cited_ids = ()
+        counter_ids = ()
     return Report(
         state=state,
         suspected_service=leader.service if leader else None,
         failure_mode=leader.failure_mode if leader else None,
         hypothesis=words.hypothesis,
         fault_interval=_when(*found.interval) if leader else FaultInterval(),
-        evidence_ids=_ids(cited),
-        counter_evidence_ids=_ids(leader.counter if leader else ()),
+        evidence_ids=cited_ids,
+        counter_evidence_ids=counter_ids,
         alternatives=words.alternatives,
         next_check=found.next_check,
         failed_sources=tuple(found.silent),
         cut_short=cut_short,
-        warnings=found.warnings,
+        warnings=warnings,
         data_as_of=_time(found.data_as_of),
         hypotheses=words.hypotheses,
         candidates=tuple(_scored(c) for c in found.ranked),

@@ -18,6 +18,15 @@ class RankedService(BaseModel):
     propagated_from: str | None = None
 
 
+class TrajectoryCall(BaseModel):
+    """One attempted collector call, in execution order."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    tool: str
+    round: int
+
+
 class Prediction(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -28,10 +37,17 @@ class Prediction(BaseModel):
     suspected_service: str | None
     failure_mode: str | None = None
     candidates: list[RankedService] = []
+    evidence_ids: list[str] = []
+    counter_evidence_ids: list[str] = []
+    available_evidence_ids: list[str] = []
+    invalid_citation_ids: list[str] = []
+    served_models: list[str] = []
+    policy_errors: list[str] = []
     failed_sources: list[str] = []
     tool_calls: int = 0
+    trajectory: list[TrajectoryCall] = []
     rounds: int = 1
-    invalid_citations: int = 0  # cited ids that are not in the observation store
+    concurrency: int = 1
     wall_ms: int
     input_tokens: int = 0
     output_tokens: int = 0
@@ -43,6 +59,15 @@ class Prediction(BaseModel):
         if self.state in ("insufficient_evidence", "failed") and self.suspected_service is not None:
             raise ValueError(f"{self.state} may not name a service")
         return self
+
+    @property
+    def invalid_citations(self) -> int:
+        """One entry per fabricated citation attempt, including repeated attempts.
+
+        Arms append final-report invalid IDs when they are not already present in model-call history.
+        Valid-but-unexposed IDs and citation-policy conflicts are trajectory errors, not fabrication.
+        """
+        return len(self.invalid_citation_ids)
 
 
 def append_prediction(path: Path, prediction: Prediction) -> None:

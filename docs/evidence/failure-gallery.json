@@ -1,0 +1,119 @@
+{
+  "split": "dev",
+  "locked_split_touched": false,
+  "method": "Deterministic source ablations through the production assessment and wording path",
+  "cases": [
+    {
+      "mode": "no_metrics_or_traces",
+      "case_id": "case_00ebbf695f34",
+      "state": "insufficient_evidence",
+      "predicted_service": null,
+      "failed_sources": [
+        "metric_window",
+        "trace_sample"
+      ],
+      "next_check": {
+        "tool": "metric_window",
+        "service": null,
+        "query": "Which service left its own baseline, and when?",
+        "args": {
+          "services": [
+            "adservice",
+            "cartservice",
+            "checkoutservice",
+            "currencyservice",
+            "emailservice",
+            "frontend",
+            "paymentservice",
+            "productcatalogservice",
+            "recommendationservice",
+            "redis",
+            "shippingservice"
+          ],
+          "start": 1705358966,
+          "end": 1705361366,
+          "step_seconds": 60
+        }
+      },
+      "warnings": [
+        "search_logs could not judge 2 of 22 comparisons: own error lines of productcatalogservice; reported failures of productcatalogservice.",
+        "search_logs data is partial for 20 of 20 comparisons, most often because baseline covers 14 of 30 buckets (323,436 samples in all).",
+        "Deploys and config changes are not recorded for this environment, so none can be ruled out."
+      ],
+      "evidence_ids": [],
+      "expected_service": "productcatalogservice"
+    },
+    {
+      "mode": "no_traces",
+      "case_id": "case_1a282006290c",
+      "state": "insufficient_evidence",
+      "predicted_service": null,
+      "failed_sources": [
+        "trace_sample"
+      ],
+      "next_check": {
+        "tool": "trace_sample",
+        "service": null,
+        "query": "Which of these services fails on its own, and which only passes on what it calls?",
+        "args": {
+          "services": [
+            "currencyservice",
+            "checkoutservice"
+          ],
+          "start": 1705702610,
+          "end": 1705705010,
+          "step_seconds": 60
+        }
+      },
+      "warnings": [
+        "metric_window could not judge 13 of 67 comparisons: error rate of cartservice, checkoutservice, currencyservice and 6 more; disk I/O of checkoutservice, shippingservice; latency of redis; traffic of redis.",
+        "metric_window data is partial for 54 of 54 comparisons, most often because baseline covers 14 of 30 buckets (74,890 samples in all).",
+        "search_logs could not judge 4 of 22 comparisons: own error lines of currencyservice, productcatalogservice; reported failures of currencyservice, productcatalogservice.",
+        "search_logs data is partial for 18 of 18 comparisons, most often because baseline covers 14 of 30 buckets (222,392 samples in all).",
+        "Deploys and config changes are not recorded for this environment, so none can be ruled out."
+      ],
+      "evidence_ids": [
+        "ev_0019",
+        "ev_0014"
+      ],
+      "expected_service": "currencyservice"
+    },
+    {
+      "mode": "no_metrics",
+      "case_id": "case_80df9c2b9bf1",
+      "state": "insufficient_evidence",
+      "predicted_service": null,
+      "failed_sources": [
+        "metric_window"
+      ],
+      "next_check": {
+        "tool": "metric_window",
+        "service": null,
+        "query": "Which service left its own baseline, and when?",
+        "args": {
+          "services": [
+            "currencyservice",
+            "adservice"
+          ],
+          "start": 1705688370,
+          "end": 1705690770,
+          "step_seconds": 60
+        }
+      },
+      "warnings": [
+        "trace_sample could not judge 9 of 46 comparisons: call time of frontend \u2192 cartservice, frontend \u2192 checkoutservice, frontend \u2192 recommendationservice; own processing time of checkoutservice; own errors of frontend; own requests of adservice, cartservice, redis and 1 more.",
+        "trace_sample data is partial for 37 of 37 comparisons, most often because baseline covers 14 of 30 buckets (712,211 samples in all).",
+        "search_logs could not judge 2 of 22 comparisons: own error lines of productcatalogservice; reported failures of productcatalogservice.",
+        "search_logs data is partial for 20 of 20 comparisons, most often because baseline covers 14 of 30 buckets (336,172 samples in all).",
+        "Deploys and config changes are not recorded for this environment, so none can be ruled out."
+      ],
+      "evidence_ids": [
+        "ev_0004",
+        "ev_0020",
+        "ev_0014",
+        "ev_0013"
+      ],
+      "expected_service": "currencyservice"
+    }
+  ]
+}

@@ -101,21 +101,22 @@ async def request_cancel(conn: Conn, tenant_id: UUID, incident_id: UUID) -> str 
 # --- the worker's side -------------------------------------------------------
 
 
-async def claim(conn: Conn, worker: str, lease_seconds: float) -> Job | None:
-    """Take the most urgent job that is ready, or whose last owner stopped reporting."""
+async def claim(conn: Conn, worker: str, lease_seconds: float, *, job_id: UUID | None = None) -> Job | None:
+    """Take the most urgent ready job, or a specific ready job when job_id is supplied."""
     row = await fetch_one(
         conn,
         "UPDATE jobs_outbox AS job SET state = 'running', attempts = attempts + 1, fence = fence + 1, "
         "lease_owner = %s, lease_until = now() + make_interval(secs => %s), "
         "started_at = coalesce(started_at, now()) "
         "FROM (SELECT tenant_id, id FROM jobs_outbox "
-        "      WHERE (state IN ('queued', 'waiting') AND available_at <= now()) "
-        "         OR (state = 'running' AND lease_until < now()) "
+        "      WHERE ((state IN ('queued', 'waiting') AND available_at <= now()) "
+        "         OR (state = 'running' AND lease_until < now())) "
+        "        AND (%s::uuid IS NULL OR id = %s) "
         "      ORDER BY severity_rank, created_at LIMIT 1 FOR NO KEY UPDATE SKIP LOCKED) AS next "
         "WHERE job.tenant_id = next.tenant_id AND job.id = next.id "
         "RETURNING job.tenant_id, job.id, job.incident_id, ordinal, attempts, fence, trace_id, created_at, "
         "started_at",
-        (worker, lease_seconds),
+        (worker, lease_seconds, job_id, job_id),
     )
     return None if row is None else Job(**row)
 

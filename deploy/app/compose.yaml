@@ -1,0 +1,82 @@
+name: sre-agent
+
+x-backend: &backend
+  build:
+    context: ../..
+    dockerfile: deploy/app/Dockerfile.backend
+  image: sre-agent-backend:local
+  environment: &backend-environment
+    - SRE_DATABASE_URL=postgresql://sre:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/sre
+    - SRE_SAMPLES=file:///data/samples
+    - SRE_MODEL_ID
+    - SRE_MODEL_REVISION
+    - SRE_MODEL_API_KEY
+    - SRE_MODEL_BASE_URL
+    - SRE_MODEL_TIMEOUT_SECONDS
+    - SRE_MODEL_INPUT_COST_PER_MILLION
+    - SRE_MODEL_OUTPUT_COST_PER_MILLION
+  volumes:
+    - samples:/data/samples
+    - ../otel-demo:/config/otel-demo:ro
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_DB: sre
+      POSTGRES_USER: sre
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sre -d sre"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  migrate:
+    <<: *backend
+    command: ["uv", "run", "--no-sync", "sre-agent", "migrate"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    <<: *backend
+    command: ["uv", "run", "--no-sync", "sre-agent", "api", "--host", "0.0.0.0", "--port", "8000"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz')"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  worker:
+    <<: *backend
+    command: ["uv", "run", "--no-sync", "sre-agent", "worker"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  frontend:
+    build:
+      context: ../..
+      dockerfile: deploy/app/Dockerfile.frontend
+    image: sre-agent-frontend:local
+    environment:
+      - API_INTERNAL_URL=http://api:8000
+      - SESSION_SECRET=${SESSION_SECRET:?set SESSION_SECRET}
+      - NEXT_TELEMETRY_DISABLED=1
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:3000:3000"
+
+volumes:
+  pgdata:
+  samples:

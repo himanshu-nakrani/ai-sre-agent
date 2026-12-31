@@ -286,6 +286,18 @@ change is listed as an alternative with nothing but its timing against it.
 `state` is `partial` when the *investigation* was cut short: out of time, model failure, repeated crashes. Gaps in the
 *data* are `warnings`. These also name every comparison that could not be judged. Leaving it out would read as healthy.
 
+### 5.6 Model identity, citation meaning, and resume
+Every model attempt has a `call_key` drawn from its operation, attempt number, prompt-template revision, and bounded
+input. A partial unique index makes recording that logical call idempotent. Once synthesis or review has a recorded
+attempt, re-entry does not call the provider again: the worker saves a deterministic partial report, or abstains when
+the recorded failure was citation-related. This favors a safe report over duplicated cost or an unbounded retry budget.
+
+The freeze identity includes model family, exact revision, gateway origin, and a hash of the full gateway URL. The
+provider's `served_model` must equal the configured exact revision; a mismatch is recorded and rejected. Fabrication
+means an ID absent from the observation store. A real ID omitted from a bounded prompt, a duplicate, or a
+supporting/counter conflict is a citation-policy error instead. Invalid attempts remain an occurrence list, so repeats
+are not hidden by set union. Citation IDs in prose are forbidden; alternatives and missing-check text are reviewed.
+
 ## 6. Missing spans are never proof (§3.2)
 
 `connectivity` needs positive client-side evidence: a connection-class error on the client span, or a dialled address
@@ -318,8 +330,8 @@ exist, so v1 builds them:
 | `llm-gateway`, `llm-eval-platform` | specs only, no code | v1 follows their written contracts and conventions |
 
 Patterns that did carry over: `FOR UPDATE SKIP LOCKED` with status-guarded updates, idempotency receipts with a request
-hash, one error envelope with a correlation id, a sequenced event log, a bounded MCP client, and tenant predicates
-inside the vector query.
+hash, one error envelope with a correlation id, a sequenced event log, and a bounded MCP client. The reviewed-case
+vector schema is reserved, but population and tenant-predicated vector queries remain deferred until the diagnosis gate.
 
 ## 9. Intake, queue and worker (SRE-01, SRE-07)
 
@@ -426,3 +438,9 @@ Whoever can make a service log a line can write to the investigator.
 - `tests/worker/test_injection.py` puts an order into every field that a stranger may fill, and compares the run with one
   that has harmless texts. Both make the same calls and change no row but their own. Outside of the quotes, both reports
   say the same word for word.
+
+### 10.6 Model gateways and alert-controlled text
+Remote model gateways require HTTPS; loopback HTTP is allowed for local development. Gateway URLs reject userinfo,
+queries, and fragments, and the endpoint is hidden from settings representations. Alert fingerprints and affected
+routes are redacted before planner prompts, while an absent route remains JSON `null`. Model prompts contain bounded,
+quoted evidence rather than raw telemetry or credentials.

@@ -11,13 +11,16 @@ import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from uuid import UUID
 
 from sre_agent.db import events, incidents, jobs, reports
+from sre_agent.db import model_calls as model_call_store
 from sre_agent.db.evidence import load_evidence, save_step, stored_steps
 from sre_agent.db.jobs import Job
 from sre_agent.db.pool import Conn, Pool, fetch_all, fetch_one
 from sre_agent.db.tenants import Environment, load_environment
 from sre_agent.domain.alert import Alert
+from sre_agent.domain.model_call import ModelCallRecord
 from sre_agent.domain.report import Report
 from sre_agent.domain.steps import Evidence, Outcome, Step
 from sre_agent.samples import SampleStore
@@ -35,10 +38,10 @@ class Brief:
     environment: Environment
 
 
-async def begin(pool: Pool, worker: str, lease_seconds: float) -> Job | None:
-    """Take the next job, if there is one."""
+async def begin(pool: Pool, worker: str, lease_seconds: float, *, job_id: UUID | None = None) -> Job | None:
+    """Take the next job, or a specific job, if there is one."""
     async with pool.connection() as conn, conn.transaction():
-        job = await jobs.claim(conn, worker, lease_seconds)
+        job = await jobs.claim(conn, worker, lease_seconds, job_id=job_id)
         if job is None:
             return None
         await incidents.set_state(conn, job.tenant_id, job.incident_id, "running")
@@ -93,7 +96,7 @@ class StoredLedger:
         outcome = await self._keep_sample(step, outcome)
         async with self.pool.connection() as conn, conn.transaction():
             await jobs.hold(conn, self.job)
-            new = await save_step(conn, self.job, step, round, outcome)
+            new = await save_step(conn, self.job, step, round, outcome, actor=self.worker)
             if new is not None:
                 await self._record(
                     conn,
@@ -124,6 +127,29 @@ class StoredLedger:
     async def evidence(self) -> Evidence:
         async with self.pool.connection() as conn:
             return await load_evidence(conn, self.job)
+
+    async def record_model_call(self, entry: ModelCallRecord) -> None:
+        async with self.pool.connection() as conn, conn.transaction():
+            await jobs.hold(conn, self.job)
+            if not await model_call_store.record(conn, self.job, entry):
+                return
+            await self._record(
+                conn,
+                "model.called",
+                operation=entry.operation,
+                status=entry.status,
+                model_id=entry.model_id,
+                model_revision=entry.model_revision,
+                prompt_revision=entry.prompt_revision,
+                input_tokens=entry.input_tokens,
+                output_tokens=entry.output_tokens,
+                cost_usd=str(entry.cost_usd),
+                error_code=entry.error_code,
+            )
+
+    async def model_calls(self) -> tuple[ModelCallRecord, ...]:
+        async with self.pool.connection() as conn:
+            return await model_call_store.load(conn, self.job)
 
     async def conclude(self, report: Report, first_abnormal: int | None) -> None:
         """The report, the incident's outcome and the end of the job, together or not at all."""

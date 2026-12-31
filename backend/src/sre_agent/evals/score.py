@@ -10,7 +10,8 @@ from pathlib import Path
 from typing import Any
 
 from sre_agent.evals.predictions import Prediction
-from sre_agent.evals.stats import cost_per_success, p95, wilson
+from sre_agent.evals.stats import cost_per_success, mcnemar_exact, p95, paired_bootstrap, wilson
+from sre_agent.evals.trajectory import trajectory_errors
 
 Key = Mapping[str, Mapping[str, Any]]
 
@@ -46,6 +47,8 @@ class Scorecard:
     abstained: int
     failed: int
     invalid_citations: int
+    trajectory_errors: int
+    concurrency: int
     p95_ms: float
     total_cost_usd: float
     cost_per_correct: float
@@ -76,6 +79,9 @@ def score(predictions: Sequence[Prediction], key: Key) -> Scorecard:
     correct = sum(c.correct for c in cases)
     faults = sorted({entry["fault"] for entry in key.values()})
     cost = float(sum(p.cost_usd for p in predictions))
+    concurrency = predictions[0].concurrency
+    if any(p.concurrency != concurrency for p in predictions):
+        raise ScoringError("predictions mix replay concurrency")
     return Scorecard(
         arm=predictions[0].arm,
         submitted=len(cases),
@@ -89,6 +95,8 @@ def score(predictions: Sequence[Prediction], key: Key) -> Scorecard:
         abstained=sum(p.state == "insufficient_evidence" for p in predictions),
         failed=sum(p.state == "failed" for p in predictions),
         invalid_citations=sum(p.invalid_citations for p in predictions),
+        trajectory_errors=sum(len(trajectory_errors(p)) for p in predictions),
+        concurrency=concurrency,
         p95_ms=p95([p.wall_ms for p in predictions]),
         total_cost_usd=cost,
         cost_per_correct=cost_per_success(cost, correct),
@@ -114,11 +122,35 @@ def _check_coverage(predictions: Sequence[Prediction], key: Key) -> None:
         raise ScoringError(f"not in the key: {', '.join(unknown)}")
 
 
+def _pairwise_row(a: Scorecard, b: Scorecard) -> str:
+    a_by_id = {case.case_id: case for case in a.cases}
+    b_by_id = {case.case_id: case for case in b.cases}
+    if a_by_id.keys() != b_by_id.keys():
+        raise ScoringError(f"cannot compare {a.arm!r} and {b.arm!r}: different cases")
+    case_ids = sorted(a_by_id)
+    aligned_a = [a_by_id[case_id] for case_id in case_ids]
+    aligned_b = [b_by_id[case_id] for case_id in case_ids]
+    interval = paired_bootstrap(
+        [float(case.correct) for case in aligned_a],
+        [float(case.correct) for case in aligned_b],
+        clusters=[case.group for case in aligned_a],
+    )
+    only_a = sum(x.correct and not y.correct for x, y in zip(aligned_a, aligned_b, strict=True))
+    only_b = sum(y.correct and not x.correct for x, y in zip(aligned_a, aligned_b, strict=True))
+    return (
+        f"| {a.arm} | {b.arm} | {len(case_ids)} | {interval.difference * 100:+.1f} pp | "
+        f"{interval.low * 100:+.1f} pp to {interval.high * 100:+.1f} pp | "
+        f"{mcnemar_exact(only_a, only_b):.4f} |"
+    )
+
+
 def render(cards: Sequence[Scorecard]) -> str:
     """Markdown tables. Every rate carries its denominator, and every headline rate its interval."""
     lines = [
-        "| Arm | Top-1 | 95% CI (Wilson) | Top-3 | Abstained | Failed | p95 time | Cost per correct |",
-        "|---|---|---|---|---|---|---|---|",
+        "| Arm | Top-1 | 95% CI (Wilson) | Top-3 | Abstained | Failed | Invalid references | "
+        "Trajectory errors | Replay concurrency | p95 replay/arm wall time | Total model cost | "
+        "Cost per correct |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for c in cards:
         low, high = c.interval
@@ -128,10 +160,32 @@ def render(cards: Sequence[Scorecard]) -> str:
             f"{c.correct}/{c.submitted} ({c.correct / c.submitted:.0%})",
             f"{low:.0%} to {high:.0%}",
             *(f"{n}/{c.submitted}" for n in (c.top3, c.abstained, c.failed)),
+            str(c.invalid_citations),
+            str(c.trajectory_errors),
+            str(c.concurrency),
             f"{c.p95_ms / 1000:.1f} s",
+            f"${c.total_cost_usd:.4f}",
             cost,
         ]
         lines.append(f"| {' | '.join(cells)} |")
+    lines += [
+        "",
+        "p95 is replay/arm wall time at the recorded concurrency shown above, "
+        "not the real API alert-to-report gate.",
+        "Trajectory errors must be zero for gate evidence; zero alone does not establish a gate pass.",
+    ]
+    if len(cards) > 1:
+        lines += [
+            "",
+            "Pairwise top-1 comparisons (A minus B), resampling case groups as clusters.",
+            "",
+            "| Arm A | Arm B | Aligned cases | Top-1 difference (A−B) | "
+            "95% paired interval | McNemar exact p |",
+            "|---|---|---|---|---|---|",
+        ]
+        for i, a in enumerate(cards):
+            for b in cards[i + 1 :]:
+                lines.append(_pairwise_row(a, b))
     faults = [g.fault for g in cards[0].by_fault]
     lines += [
         "",

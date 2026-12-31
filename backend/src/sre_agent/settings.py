@@ -1,19 +1,66 @@
-"""Everything a deployment may change. Read from ``SRE_*`` environment variables."""
+"""Deployment settings read from ``SRE_*`` environment variables."""
 
 from __future__ import annotations
 
+from decimal import Decimal
 from urllib.parse import urlsplit
 
 import psycopg
 from psycopg.conninfo import conninfo_to_dict
-from pydantic import Field, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
-class Settings(BaseSettings):
+def validate_gateway_url(endpoint: str | None) -> str | None:
+    if endpoint is None:
+        return None
+    url = urlsplit(endpoint)
+    local = url.hostname in ("localhost", "127.0.0.1", "::1")
+    if url.scheme not in ("http", "https") or not url.netloc:
+        raise ValueError("expected an http(s) model gateway URL")
+    if url.scheme == "http" and not local:
+        raise ValueError("remote model gateways require https")
+    if url.username or url.password or url.query or url.fragment:
+        raise ValueError("model gateway URLs must not contain credentials, queries, or fragments")
+    return endpoint
+
+
+class ModelSettings(BaseSettings):
+    """Provider configuration shared by workers and standalone model evaluation."""
+
     model_config = SettingsConfigDict(
         env_prefix="SRE_", extra="ignore", frozen=True, hide_input_in_errors=True
     )
+
+    # Without model_id, investigations retain the deterministic fallback.
+    model_id: str | None = Field(default=None, min_length=1)
+    model_revision: str | None = Field(default=None, min_length=1)
+    model_api_key: SecretStr | None = Field(default=None, repr=False)
+    model_base_url: str | None = Field(default=None, repr=False)
+    model_timeout_seconds: float = Field(default=20.0, gt=0, le=120)
+    model_input_cost_per_million: Decimal = Field(default=Decimal(0), ge=0)
+    model_output_cost_per_million: Decimal = Field(default=Decimal(0), ge=0)
+
+    @model_validator(mode="after")
+    def _model_is_pinned_and_priced(self) -> ModelSettings:
+        if self.model_id is None:
+            return self
+        if self.model_revision is None:
+            raise ValueError("model_revision must pin the exact model used for API calls")
+        if self.model_input_cost_per_million <= 0 or self.model_output_cost_per_million <= 0:
+            raise ValueError("model input and output prices must be positive when a model is configured")
+        if self.model_api_key is None:
+            raise ValueError("model_api_key is required for direct or gateway model access")
+        return self
+
+    @field_validator("model_base_url")
+    @classmethod
+    def _is_an_http_endpoint(cls, endpoint: str | None) -> str | None:
+        return validate_gateway_url(endpoint)
+
+
+class Settings(ModelSettings):
+    """API and worker configuration; a database is not needed for standalone model evaluation."""
 
     database_url: str = Field(repr=False)  # may hold a password, so it never appears in a log line
     db_connections: int = Field(default=10, ge=2, le=100)

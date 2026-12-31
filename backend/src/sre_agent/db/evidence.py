@@ -16,7 +16,9 @@ from sre_agent.domain.observation import Observation
 from sre_agent.domain.steps import Call, Evidence, Outcome
 
 
-async def save_step(conn: Conn, job: Job, step: int, round: int, outcome: Outcome) -> int | None:
+async def save_step(
+    conn: Conn, job: Job, step: int, round: int, outcome: Outcome, *, actor: str = "unknown"
+) -> int | None:
     """Store one tool call with what it showed. The caller holds the job, so nobody else is writing.
 
     Returns how many observations were new, or None when this step was stored before.
@@ -24,10 +26,11 @@ async def save_step(conn: Conn, job: Job, step: int, round: int, outcome: Outcom
     call = await fetch_one(
         conn,
         "INSERT INTO tool_calls (tenant_id, incident_id, seq, job_id, step, round, tool_name, reason, "
-        "args_hash, args, status, error_code, message, latency_ms, data_until) "
+        "args_hash, args, status, error_code, message, latency_ms, data_until, actor, trace_id) "
         "SELECT %(tenant)s, %(incident)s, (SELECT coalesce(max(seq), 0) + 1 FROM tool_calls "
         "WHERE tenant_id = %(tenant)s AND incident_id = %(incident)s), %(job)s, %(step)s, %(round)s, "
-        "%(tool)s, %(reason)s, %(hash)s, %(args)s, %(status)s, %(code)s, %(message)s, %(latency)s, %(until)s "
+        "%(tool)s, %(reason)s, %(hash)s, %(args)s, %(status)s, %(code)s, %(message)s, "
+        "%(latency)s, %(until)s, %(actor)s, %(trace)s "
         "ON CONFLICT (tenant_id, job_id, step) DO NOTHING RETURNING seq",
         {
             "tenant": job.tenant_id,
@@ -44,6 +47,8 @@ async def save_step(conn: Conn, job: Job, step: int, round: int, outcome: Outcom
             "message": _storable(outcome.message),
             "latency": outcome.latency_ms,
             "until": _time(outcome.data_until),
+            "actor": actor,
+            "trace": job.trace_id,
         },
     )
     if call is None:

@@ -5,11 +5,12 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
-from typing import Annotated, Any
+from typing import Annotated, Any, Never
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, Path, Query, Request, Response
 from fastapi.routing import APIRoute
+from psycopg.rows import DictRow
 
 from sre_agent.api.auth import Principal, allow, authenticate
 from sre_agent.api.errors import ApiError, ErrorBody, correlation_id
@@ -25,9 +26,13 @@ from sre_agent.api.schemas import (
     IncidentState,
     Me,
     ObservationDetail,
+    ReviewEdit,
+    ReviewIn,
+    ReviewList,
+    ReviewOut,
     State,
 )
-from sre_agent.db import incidents, read
+from sre_agent.db import incidents, read, reviews
 from sre_agent.db.events import list_events
 from sre_agent.db.incidents import InvestigationActive, Origin, QueueFull
 from sre_agent.db.pool import Conn, Pool
@@ -75,6 +80,7 @@ router = APIRouter(prefix="/v1", route_class=SecuredRoute, responses=ERRORS)
 Sender = Annotated[Principal, Depends(allow("alert:send"))]
 Reader = Annotated[Principal, Depends(allow("incident:read"))]
 Manager = Annotated[Principal, Depends(allow("incident:manage"))]
+Reviewer = Annotated[Principal, Depends(allow("review:write"))]
 IdempotencyKey = Annotated[str | None, Header(alias="Idempotency-Key")]
 
 
@@ -168,7 +174,7 @@ async def queue(
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     offset: Annotated[int, Query(ge=0, le=100_000)] = 0,
 ) -> IncidentList:
-    """The queue: most severe first, newest first within a severity (SRE-06 AC1)."""
+    """The queue: most severe first, oldest first within a severity (SRE-06 AC1)."""
     async with connect(request) as conn, read.snapshot(conn):
         rows, total = await read.list_incidents(
             conn, me.tenant_id, states=state or (), environment=environment, limit=limit, offset=offset
@@ -213,6 +219,93 @@ async def events(
         await _must_exist(conn, me, incident_id)
         rows = await list_events(conn, me.tenant_id, incident_id, after=after_sequence, limit=limit)
     return Events.model_validate({"events": rows})
+
+
+# --- reviews and handover ----------------------------------------------------
+
+
+@router.post("/incidents/{incident_id}/reviews", status_code=201, tags=["reviews"])
+async def save_review(
+    request: Request,
+    incident_id: UUID,
+    body: ReviewIn,
+    me: Reviewer,
+    idempotency_key: IdempotencyKey = None,
+) -> ReviewOut:
+    async with connect(request) as conn, conn.transaction():
+        await _must_exist(conn, me, incident_id)
+
+        async def work() -> dict[str, Any]:
+            return await _review_result(
+                reviews.create_review(
+                    conn,
+                    tenant_id=me.tenant_id,
+                    incident_id=incident_id,
+                    reviewer_id=me.actor,
+                    trace_id=correlation_id(request),
+                    report_revision=body.report_revision,
+                    outcome=body.outcome,
+                    final_service_label=body.final_service_label,
+                    handover_note=body.handover_note,
+                )
+            )
+
+        answer = await once(
+            conn, me.tenant_id, f"reviews:{incident_id}", idempotency_key, body.model_dump_json(), work
+        )
+    return ReviewOut.model_validate(answer)
+
+
+@router.get("/incidents/{incident_id}/reviews", tags=["reviews"])
+async def review_list(request: Request, incident_id: UUID, me: Reader) -> ReviewList:
+    async with connect(request) as conn:
+        await _must_exist(conn, me, incident_id)
+        rows = await reviews.list_reviews(conn, me.tenant_id, incident_id)
+    return ReviewList.model_validate({"reviews": rows})
+
+
+@router.put("/incidents/{incident_id}/reviews/{review_id}", tags=["reviews"])
+async def edit_review(
+    request: Request,
+    incident_id: UUID,
+    review_id: str,
+    me: Reviewer,
+    body: ReviewEdit | None = None,
+    idempotency_key: IdempotencyKey = None,
+) -> ReviewOut:
+    async with connect(request) as conn, conn.transaction():
+        await _must_exist(conn, me, incident_id)
+        try:
+            parsed_review_id = UUID(review_id)
+        except ValueError:
+            raise _unknown_review() from None
+        if body is None:
+            raise ApiError(422, "invalid_request", "Some fields are missing or wrong.")
+
+        async def work() -> dict[str, Any]:
+            return await _review_result(
+                reviews.update_review(
+                    conn,
+                    tenant_id=me.tenant_id,
+                    incident_id=incident_id,
+                    review_id=parsed_review_id,
+                    reviewer_id=me.actor,
+                    trace_id=correlation_id(request),
+                    outcome=body.outcome,
+                    final_service_label=body.final_service_label,
+                    handover_note=body.handover_note,
+                )
+            )
+
+        answer = await once(
+            conn,
+            me.tenant_id,
+            f"review:{incident_id}:{parsed_review_id}",
+            idempotency_key,
+            body.model_dump_json(),
+            work,
+        )
+    return ReviewOut.model_validate(answer)
 
 
 # --- what a commander may do to an investigation -----------------------------
@@ -272,6 +365,43 @@ async def _change(
 # --- shared ------------------------------------------------------------------
 
 
+_LABEL_MESSAGES = {
+    "prediction_required": "This report has no predicted service to accept.",
+    "final_label_required": "A correction requires a final service label.",
+    "unexpected_final_label": "Accepted and rejected reviews must not include a final service label.",
+    "service_not_in_inventory": "That service is not in the environment's inventory.",
+    "label_matches_prediction": "A corrected label must differ from the predicted service.",
+}
+
+
+async def _review_result(call: Awaitable[DictRow]) -> dict[str, Any]:
+    try:
+        row = await call
+    except reviews.ReviewError as exc:
+        _raise_review_error(exc)
+    return ReviewOut.model_validate(row).model_dump(mode="json")
+
+
+def _raise_review_error(exc: reviews.ReviewError) -> Never:
+    if isinstance(exc, reviews.ReportNotFound):
+        raise ApiError(404, "not_found", "There is no report to review.") from None
+    if isinstance(exc, reviews.ReviewNotFound):
+        raise _unknown_review() from None
+    if isinstance(exc, reviews.StaleRevision):
+        raise ApiError(409, "stale_revision", "Reviews must target the latest report revision.") from None
+    if isinstance(exc, reviews.ReviewExists):
+        raise ApiError(
+            409, "review_exists", "This reviewer has already reviewed this report revision."
+        ) from None
+    if isinstance(exc, reviews.NotOriginalReviewer):
+        raise ApiError(
+            403, "not_original_reviewer", "Only the original reviewer may edit this review."
+        ) from None
+    if isinstance(exc, reviews.InvalidLabel):
+        raise ApiError(422, exc.code, _LABEL_MESSAGES[exc.code]) from None
+    raise AssertionError(f"Unhandled review error: {type(exc).__name__}") from exc
+
+
 def _origin(request: Request, me: Principal) -> Origin:
     return Origin(tenant_id=me.tenant_id, actor=me.actor, trace_id=correlation_id(request))
 
@@ -279,6 +409,9 @@ def _origin(request: Request, me: Principal) -> Origin:
 def _unknown_incident() -> ApiError:
     return ApiError(404, "not_found", "There is no such incident.")
 
+
+def _unknown_review() -> ApiError:
+    return ApiError(404, "not_found", "There is no such review.")
 
 async def _must_exist(conn: Conn, me: Principal, incident_id: UUID) -> None:
     """An incident of another tenant and one that never existed are the same answer."""

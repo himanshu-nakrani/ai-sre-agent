@@ -77,6 +77,20 @@ def test_paired_bootstrap_resamples_whole_clusters():
     assert r.low == r.high == pytest.approx(1 / 3)
 
 
+def test_paired_bootstrap_cluster_draw_uses_the_resampled_case_count():
+    # Seed 4 draws the three-case cluster twice: six differences over six resampled cases, not
+    # over the original four cases. The point estimate remains the original 3/4.
+    r = stats.paired_bootstrap(
+        [1, 1, 1, 0],
+        [0, 0, 0, 0],
+        clusters=["g1", "g1", "g1", "g2"],
+        resamples=1,
+        seed=4,
+    )
+    assert r.difference == pytest.approx(3 / 4)
+    assert r.low == r.high == 1.0
+
+
 def test_paired_bootstrap_requires_matched_cases():
     with pytest.raises(ValueError, match="same cases"):
         stats.paired_bootstrap([1, 0], [1])

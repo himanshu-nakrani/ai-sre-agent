@@ -8,6 +8,7 @@ from typing import Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from sre_agent.domain.model_call import ModelCallRecord
 from sre_agent.domain.observation import Source
 from sre_agent.domain.ranking import FailureMode
 
@@ -72,9 +73,11 @@ class Provenance(_Frozen):
     tool_failures: tuple[ToolFailure, ...] = ()
     model_id: str | None = None  # None when no model took part
     model_revision: str | None = None
+    served_model: str | None = None
     prompt_revision: str | None = None
     token_usage: dict[str, int] = Field(default_factory=lambda: {"input": 0, "output": 0})
     cost_usd: Decimal = Decimal(0)
+    model_calls: tuple[ModelCallRecord, ...] = ()
 
 
 class Report(_Frozen):
