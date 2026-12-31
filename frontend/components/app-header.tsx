@@ -44,7 +44,7 @@ export function AppHeader() {
 
   return (
     <header className="sticky top-0 z-40 border-b border-slate-800/90 bg-[#070b14]/90 backdrop-blur-xl">
-      <div className="mx-auto flex min-h-16 max-w-[1600px] items-center gap-4 px-4 py-3 sm:px-6 lg:px-8">
+      <div className="mx-auto flex min-h-16 max-w-[1600px] items-center gap-2 px-4 py-3 sm:gap-4 sm:px-6 lg:px-8">
         <Link
           href="/"
           className="flex shrink-0 items-center gap-2.5 rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
@@ -53,7 +53,7 @@ export function AppHeader() {
           <span className="flex size-9 items-center justify-center rounded-xl border border-cyan-400/30 bg-cyan-400/10 text-cyan-300">
             <Activity className="size-5" aria-hidden="true" />
           </span>
-          <span>
+          <span className="hidden sm:block">
             <span className="block text-sm font-bold tracking-tight text-white">Signal</span>
             <span className="block text-[10px] font-medium tracking-[0.18em] text-slate-500">AI SRE CONSOLE</span>
           </span>
@@ -84,12 +84,12 @@ export function AppHeader() {
         </nav>
 
         <div className="ml-auto flex min-w-0 items-center gap-3">
-          <span className="hidden items-center gap-1.5 rounded-full border border-slate-800 bg-slate-900/70 px-3 py-1 text-[11px] font-medium text-slate-400 lg:inline-flex">
+          <span className="hidden items-center gap-1.5 rounded-full border border-slate-800 bg-slate-900/70 px-3 py-1 text-[11px] font-medium text-slate-400 xl:inline-flex">
             <ShieldCheck className="size-3.5 text-emerald-400" aria-hidden="true" />
             Read-only diagnostics
           </span>
           {logoutError ? <span role="alert" className="text-[10px] text-rose-300">Sign-out failed</span> : null}
-          <div className="min-w-0 text-right" aria-live="polite">
+          <div className="hidden min-w-0 text-right lg:block" aria-live="polite">
             {meLoading && !me ? (
               <span className="text-xs text-slate-500">Connecting…</span>
             ) : meError && !me ? (
@@ -116,7 +116,7 @@ export function AppHeader() {
               aria-label="Sign out"
             >
               <LogOut className="size-4" aria-hidden="true" />
-              <span className="hidden sm:inline">{loggingOut ? "Signing out…" : "Sign out"}</span>
+              <span className="hidden lg:inline">{loggingOut ? "Signing out…" : "Sign out"}</span>
             </button>
           ) : null}
         </div>
