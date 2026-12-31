@@ -166,48 +166,70 @@ export function IncidentQueue() {
       {incidents.length > 0 ? (
         <section className="panel overflow-hidden" aria-label="Incidents">
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[1180px] border-collapse text-left text-sm">
+            <table className="w-full min-w-0 table-fixed border-collapse text-left text-sm xl:min-w-[1180px] xl:table-auto">
               <caption className="sr-only">Incidents sorted by severity descending and oldest first</caption>
               <thead className="border-b border-slate-800 bg-slate-950/50 text-[10px] uppercase tracking-[0.14em] text-slate-500">
                 <tr>
-                  <th scope="col" className="px-4 py-3 font-semibold">Severity</th>
+                  <th scope="col" className="w-20 px-4 py-3 font-semibold xl:w-auto">Severity</th>
                   <th scope="col" className="px-4 py-3 font-semibold">Incident</th>
-                  <th scope="col" className="px-4 py-3 font-semibold">Route / environment</th>
-                  <th scope="col" className="px-4 py-3 font-semibold">Investigation</th>
-                  <th scope="col" className="px-4 py-3 font-semibold">Leading assessment</th>
-                  <th scope="col" className="px-4 py-3 font-semibold">First abnormal</th>
-                  <th scope="col" className="px-4 py-3 font-semibold">Alerts</th>
-                  <th scope="col" className="px-4 py-3"><span className="sr-only">Open</span></th>
+                  <th scope="col" className="hidden px-4 py-3 font-semibold xl:table-cell">Route / environment</th>
+                  <th scope="col" className="hidden px-4 py-3 font-semibold xl:table-cell">Investigation</th>
+                  <th scope="col" className="hidden px-4 py-3 font-semibold xl:table-cell">Leading assessment</th>
+                  <th scope="col" className="hidden px-4 py-3 font-semibold xl:table-cell">First abnormal</th>
+                  <th scope="col" className="hidden px-4 py-3 font-semibold xl:table-cell">Alerts</th>
+                  <th scope="col" className="w-14 px-2 py-3 xl:w-auto xl:px-4"><span className="sr-only">Open</span></th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/80">
                 {incidents.map((incident) => (
                   <tr key={incident.incident_id} className="transition hover:bg-slate-800/30">
-                    <td className="px-4 py-4"><SeverityBadge severity={incident.severity} /></td>
-                    <td className="max-w-64 px-4 py-4">
+                    <td className="w-20 px-4 py-4 align-top xl:w-auto"><SeverityBadge severity={incident.severity} /></td>
+                    <td className="min-w-0 px-4 py-4 align-top xl:max-w-64">
                       <Link
                         href={`/incidents/${encodeURIComponent(incident.incident_id)}`}
-                        className="block truncate font-medium text-slate-100 underline decoration-slate-700 underline-offset-4 transition hover:text-cyan-300 focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
+                        className="block break-words font-medium text-slate-100 underline decoration-slate-700 underline-offset-4 transition hover:text-cyan-300 focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 xl:truncate"
                       >
                         {incident.fingerprint}
                       </Link>
-                      <span className="mt-1 block truncate font-mono text-[10px] text-slate-500" title={incident.incident_id}>
+                      <span className="mt-1 block break-all font-mono text-[10px] text-slate-500 xl:truncate" title={incident.incident_id}>
                         {incident.incident_id}
                       </span>
+                      <div className="mt-3 space-y-2 xl:hidden">
+                        <div>
+                          <p className="break-words font-mono text-xs text-slate-300"><span className="sr-only">Affected route: </span>{incident.affected_route ?? "Route not supplied"}</p>
+                          <p className="mt-1 text-xs text-slate-500"><span className="sr-only">Environment: </span>{incident.environment}</p>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          <span className="sr-only">Investigation status:</span>
+                          <StateBadge state={incident.state} />
+                          <ReportStateBadge state={incident.report_state} />
+                        </div>
+                        <div className="text-xs">
+                          <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-slate-500">Leading assessment</p>
+                          <p className="mt-1 font-medium text-slate-200">
+                            {incident.suspected_service ?? (incident.report_state === "insufficient_evidence" ? "No suspect · abstained" : "Not yet assessed")}
+                          </p>
+                          <p className="mt-1 text-[11px] text-slate-500">Hint: {incident.service_hint}</p>
+                        </div>
+                        <div className="flex flex-wrap justify-between gap-2 text-[11px] text-slate-500">
+                          <span><span className="sr-only">First abnormal: </span>{incident.first_abnormal_at ? formatTimestamp(incident.first_abnormal_at) : "Not yet observed"}</span>
+                          <span>Alert count: {incident.alert_count}</span>
+                        </div>
+                      </div>
                     </td>
-                    <td className="max-w-56 px-4 py-4">
+                    <td className="hidden max-w-56 px-4 py-4 xl:table-cell">
                       <span className="block truncate font-mono text-xs text-slate-300">
                         {incident.affected_route ?? "Route not supplied"}
                       </span>
                       <span className="mt-1 block truncate text-xs text-slate-500">{incident.environment}</span>
                     </td>
-                    <td className="px-4 py-4">
+                    <td className="hidden px-4 py-4 xl:table-cell">
                       <div className="flex flex-wrap gap-1.5">
                         <StateBadge state={incident.state} />
                         <ReportStateBadge state={incident.report_state} />
                       </div>
                     </td>
-                    <td className="max-w-48 px-4 py-4">
+                    <td className="hidden max-w-48 px-4 py-4 xl:table-cell">
                       {incident.suspected_service ? (
                         <span className="block truncate font-medium text-slate-200" title={incident.suspected_service}>
                           {incident.suspected_service}
@@ -219,7 +241,7 @@ export function IncidentQueue() {
                       )}
                       <span className="mt-1 block text-[11px] text-slate-500">Hint: {incident.service_hint}</span>
                     </td>
-                    <td className="px-4 py-4">
+                    <td className="hidden px-4 py-4 xl:table-cell">
                       <span className="block text-xs text-slate-300">
                         {incident.first_abnormal_at ? formatTimestamp(incident.first_abnormal_at) : "Not yet observed"}
                       </span>
@@ -227,8 +249,8 @@ export function IncidentQueue() {
                         Seen {formatRelativeTime(incident.first_seen_at)}
                       </span>
                     </td>
-                    <td className="px-4 py-4 text-slate-300">{incident.alert_count}</td>
-                    <td className="px-4 py-4">
+                    <td className="hidden px-4 py-4 text-slate-300 xl:table-cell">{incident.alert_count}</td>
+                    <td className="w-14 px-2 py-4 align-top xl:w-auto xl:px-4">
                       <Link
                         href={`/incidents/${encodeURIComponent(incident.incident_id)}`}
                         className="btn-ghost"
